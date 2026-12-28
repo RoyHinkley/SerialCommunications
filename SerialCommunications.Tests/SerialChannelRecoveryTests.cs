@@ -127,9 +127,11 @@ public sealed class SerialChannelRecoveryTests
         Assert.True(device.Command(new byte[] { 0x22 }));
         original.IsAvailable = false;
 
-        // Leave the first write blocked until connection maintenance has observed the loss and entered teardown.
-        // That prevents the transmit worker from dequeuing the second command before the old session is stopped.
-        Assert.True(SpinWait.SpinUntil(() => device.ConnectionState == SerialConnectionState.Connected && !original.IsOpen, TimeSpan.FromSeconds(2)));
+        // Wait until admission is stopped, then let the write return. Recovery must
+        // not close or dispose the transport to interrupt the outstanding call.
+        Assert.True(SpinWait.SpinUntil(() => !device.Ready, TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, original.CloseCalls);
+        Assert.Equal(0, original.DisposeCalls);
         writeGate.Set();
 
         Assert.True(SpinWait.SpinUntil(() => factory.Created.Count >= 2 && device.ConnectionState == SerialConnectionState.Connected, TimeSpan.FromSeconds(2)));

@@ -38,7 +38,7 @@ public sealed class SerialChannelTransportLifecycleTests
     }
 
     [Fact]
-    public async Task Disconnect_closes_transport_to_interrupt_blocked_worker_before_joining_it()
+    public async Task Disconnect_waits_for_blocked_write_before_touching_transport()
     {
         var factory = new FakeSerialTransportFactory();
         var transport = factory.Enqueue();
@@ -47,41 +47,52 @@ public sealed class SerialChannelTransportLifecycleTests
         using var device = new SerialChannel(Settings(), factory);
         Assert.True(device.Connect());
         Assert.True(device.Command(new byte[] { 0x41 }));
-        Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+        try
+        {
+            Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            var disconnect = Task.Run(device.Disconnect);
+            Assert.True(SpinWait.SpinUntil(() => !device.Ready, TimeSpan.FromSeconds(2)));
+            Assert.Equal(0, transport.CloseCalls);
+            Assert.Equal(0, transport.DisposeCalls);
 
-        var disconnect = Task.Run(device.Disconnect);
-        Assert.True(await disconnect.WaitAsync(TimeSpan.FromSeconds(2)));
-
-        Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
-        Assert.False(device.ConnectionRequested);
-        Assert.Equal(1, transport.CloseCalls);
-        Assert.Equal(1, transport.DisposeCalls);
-        Assert.Equal(0, transport.DataReceivedSubscriptions);
-        Assert.Equal(0, transport.PinChangedSubscriptions);
+            writeGate.Set();
+            Assert.True(await disconnect.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
+            Assert.False(device.ConnectionRequested);
+            Assert.Equal(1, transport.CloseCalls);
+            Assert.Equal(1, transport.DisposeCalls);
+            Assert.Equal(0, transport.DataReceivedSubscriptions);
+            Assert.Equal(0, transport.PinChangedSubscriptions);
+        }
+        finally { writeGate.Set(); }
     }
 
     [Fact]
-    public async Task Disconnect_disposes_transport_before_join_when_close_does_not_interrupt_blocked_worker()
+    public async Task Disconnect_waits_for_blocked_receive_before_touching_transport()
     {
         var factory = new FakeSerialTransportFactory();
         var transport = factory.Enqueue();
-        using var writeGate = new ManualResetEventSlim(false);
-        transport.WriteGate = writeGate;
-        transport.CloseInterruptsBlockedWrite = false;
+        using var readGate = new ManualResetEventSlim(false);
+        transport.ReadGate = readGate;
         using var device = new SerialChannel(Settings(), factory);
         Assert.True(device.Connect());
-        Assert.True(device.Command(new byte[] { 0x41 }));
-        Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+        transport.EnqueueReceived(0x41);
+        transport.RaiseDataReceived();
+        try
+        {
+            Assert.True(transport.ReadEntered.Wait(TimeSpan.FromSeconds(2)));
+            var disconnect = Task.Run(device.Disconnect);
+            Assert.True(SpinWait.SpinUntil(() => !device.Ready, TimeSpan.FromSeconds(2)));
+            Assert.Equal(0, transport.CloseCalls);
+            Assert.Equal(0, transport.DisposeCalls);
 
-        var disconnect = Task.Run(device.Disconnect);
-        Assert.True(await disconnect.WaitAsync(TimeSpan.FromSeconds(2)));
-
-        Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
-        Assert.False(device.ConnectionRequested);
-        Assert.Equal(1, transport.CloseCalls);
-        Assert.Equal(1, transport.DisposeCalls);
-        Assert.Equal(0, transport.DataReceivedSubscriptions);
-        Assert.Equal(0, transport.PinChangedSubscriptions);
+            readGate.Set();
+            Assert.True(await disconnect.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
+            Assert.Equal(1, transport.CloseCalls);
+            Assert.Equal(1, transport.DisposeCalls);
+        }
+        finally { readGate.Set(); }
     }
 
     [Fact]

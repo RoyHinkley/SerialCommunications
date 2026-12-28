@@ -19,19 +19,22 @@ internal sealed class MessageDispatchQueue : IDisposable
     private readonly ConcurrentQueue<DecodedMessage> queue = new();
     private readonly AutoResetEvent signal = new(false);
     private readonly Thread worker;
+    private readonly WaitHandle? quarantineSignal;
     private volatile bool active = true;
-    private bool disposed;
+    private int disposed;
 
     public MessageDispatchQueue(
         IMessageDecoder decoder,
         Action<DecodedMessage> consumer,
         Action<Exception>? consumerError = null,
-        Action<DecodedMessage>? decoded = null)
+        Action<DecodedMessage>? decoded = null,
+        WaitHandle? quarantineSignal = null)
     {
         this.decoder = decoder ?? throw new ArgumentNullException(nameof(decoder));
         this.consumer = consumer ?? throw new ArgumentNullException(nameof(consumer));
         this.consumerError = consumerError;
         this.decoded = decoded;
+        this.quarantineSignal = quarantineSignal;
         worker = new Thread(Dispatch) { Name = "serial message dispatch", IsBackground = true };
         worker.Start();
     }
@@ -98,14 +101,16 @@ internal sealed class MessageDispatchQueue : IDisposable
 
     private void Enqueue(DecodedMessage message)
     {
-        if (!active) return;
+        if (!active || quarantineSignal?.WaitOne(0) == true) return;
         try { decoded?.Invoke(message); }
         catch (Exception e) { ReportError(e); }
 
+        if (!active || quarantineSignal?.WaitOne(0) == true) return;
         ApplyPendingDecoder();
+        if (!active || quarantineSignal?.WaitOne(0) == true) return;
 
         queue.Enqueue(message);
-        signal.Set();
+        try { signal.Set(); } catch (ObjectDisposedException) when (!active) { }
     }
 
     private void ApplyPendingDecoder()
@@ -121,22 +126,26 @@ internal sealed class MessageDispatchQueue : IDisposable
 
     private void Dispatch()
     {
+        var waits = quarantineSignal is null ? null : new WaitHandle[] { quarantineSignal, signal };
         try
         {
-            while (active)
+            while (active && quarantineSignal?.WaitOne(0) != true)
             {
                 if (!queue.TryDequeue(out var message))
                 {
-                    signal.WaitOne();
+                    if (waits is null) signal.WaitOne();
+                    else WaitHandle.WaitAny(waits);
                     continue;
                 }
 
+                if (!active || quarantineSignal?.WaitOne(0) == true) break;
                 try { consumer(message); }
                 catch (Exception e) { ReportError(e); }
             }
         }
         finally
         {
+            active = false;
             while (queue.TryDequeue(out _)) { }
             signal.Dispose();
         }
@@ -150,21 +159,15 @@ internal sealed class MessageDispatchQueue : IDisposable
 
     public void Dispose()
     {
-        lock (decoderLock)
-        {
-            if (disposed) return;
-            disposed = true;
-            active = false;
-            while (queue.TryDequeue(out _)) { }
-            if (worker.IsAlive)
-            {
-                try { signal.Set(); }
-                catch (ObjectDisposedException) { }
-            }
-        }
+        // Do not wait for a decoder lock held by a retiring receive worker.
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        active = false;
+        while (queue.TryDequeue(out _)) { }
+        try { signal.Set(); }
+        catch (ObjectDisposedException) { }
         // Deliberately do not join. A consumer is application code and may block indefinitely;
         // serial disconnect/disposal must never inherit that lifetime.
     }
 
-    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(disposed, this);
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
 }

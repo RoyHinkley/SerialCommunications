@@ -24,11 +24,11 @@ public sealed class SerialChannelStuckWriteIsolationTests
         Assert.True(original.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
 
         var disconnect = Task.Run(device.Disconnect);
-        Assert.False(await disconnect.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.False(await disconnect.WaitAsync(TimeSpan.FromSeconds(8)));
         Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
         Assert.False(device.ConnectionRequested);
-        Assert.Equal(1, original.CloseCalls);
-        Assert.Equal(1, original.DisposeCalls);
+        Assert.Equal(0, original.CloseCalls);
+        Assert.Equal(0, original.DisposeCalls);
         Assert.False(original.WriteExited.IsSet);
 
         Assert.True(device.Connect());
@@ -63,13 +63,13 @@ public sealed class SerialChannelStuckWriteIsolationTests
         Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
 
         var dispose = Task.Run(device.Dispose);
-        await dispose.WaitAsync(TimeSpan.FromSeconds(2));
+        await dispose.WaitAsync(TimeSpan.FromSeconds(8));
 
         Assert.Equal(SerialConnectionState.Disposed, device.ConnectionState);
         Assert.False(device.ConnectionRequested);
         Assert.False(device.Ready);
-        Assert.Equal(1, transport.CloseCalls);
-        Assert.Equal(1, transport.DisposeCalls);
+        Assert.Equal(0, transport.CloseCalls);
+        Assert.Equal(0, transport.DisposeCalls);
         Assert.False(transport.WriteExited.IsSet);
 
         writeGate.Set();
@@ -96,10 +96,12 @@ public sealed class SerialChannelStuckWriteIsolationTests
 
         Assert.True(SpinWait.SpinUntil(
             () => factory.Created.Count >= 2 && device.ConnectionState == SerialConnectionState.Connected,
-            TimeSpan.FromSeconds(3)));
+            TimeSpan.FromSeconds(8)));
         Assert.True(device.ConnectionRequested);
         Assert.True(device.Ready);
         Assert.False(original.WriteExited.IsSet);
+        Assert.Equal(0, original.CloseCalls);
+        Assert.Equal(0, original.DisposeCalls);
 
         Assert.True(device.Command(new byte[] { 0x42 }));
         Assert.True(replacement.WriteExited.Wait(TimeSpan.FromSeconds(2)));

@@ -55,6 +55,11 @@ internal sealed class FakeSerialTransport : ISerialTransport
     public ManualResetEventSlim WriteEntered { get; } = new(false);
     public ManualResetEventSlim WriteExited { get; } = new(false);
     public ManualResetEventSlim? WriteGate { get; set; }
+    public ManualResetEventSlim CloseEntered { get; } = new(false);
+    public ManualResetEventSlim CloseExited { get; } = new(false);
+    public ManualResetEventSlim? CloseGate { get; set; }
+    public ManualResetEventSlim ReadEntered { get; } = new(false);
+    public ManualResetEventSlim? ReadGate { get; set; }
 
     public int OpenCalls { get; private set; }
     public int ReadCalls { get; private set; }
@@ -128,9 +133,15 @@ internal sealed class FakeSerialTransport : ISerialTransport
     public void Close()
     {
         CloseCalls++;
-        IsOpen = false;
-        if (CloseInterruptsBlockedWrite) closed.Set();
-        if (CloseException is not null) throw CloseException;
+        CloseEntered.Set();
+        try
+        {
+            CloseGate?.Wait();
+            IsOpen = false;
+            if (CloseInterruptsBlockedWrite) closed.Set();
+            if (CloseException is not null) throw CloseException;
+        }
+        finally { CloseExited.Set(); }
     }
 
     public void DiscardOutBuffer()
@@ -146,6 +157,8 @@ internal sealed class FakeSerialTransport : ISerialTransport
     public int Read(byte[] buffer, int offset, int count)
     {
         ReadCalls++;
+        ReadEntered.Set();
+        ReadGate?.Wait();
         if (ReadException is not null) throw ReadException;
         lock (receiveSync)
         {

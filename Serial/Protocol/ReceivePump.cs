@@ -17,9 +17,10 @@ internal sealed class ReceivePump : IDisposable
     private readonly Func<TimeSpan> silenceInterval;
     private readonly AutoResetEvent signal = new(false);
     private readonly Thread worker;
+    private readonly WaitHandle? quarantineSignal;
     private volatile bool active = true;
     private long notificationVersion;
-    private bool disposed;
+    private int disposed;
 
     public ReceivePump(
         Action acquireAvailable,
@@ -36,19 +37,21 @@ internal sealed class ReceivePump : IDisposable
         Action acquireAvailable,
         Action silenceElapsed,
         Func<TimeSpan> silenceInterval,
-        Action<Exception>? acquisitionError = null)
+        Action<Exception>? acquisitionError = null,
+        WaitHandle? quarantineSignal = null)
     {
         this.acquireAvailable = acquireAvailable ?? throw new ArgumentNullException(nameof(acquireAvailable));
         this.silenceElapsed = silenceElapsed ?? throw new ArgumentNullException(nameof(silenceElapsed));
         this.silenceInterval = silenceInterval ?? throw new ArgumentNullException(nameof(silenceInterval));
         this.acquisitionError = acquisitionError;
+        this.quarantineSignal = quarantineSignal;
         worker = new Thread(Run) { Name = "serial receive acquisition", IsBackground = true };
         worker.Start();
     }
 
     public void SignalDataAvailable()
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         Interlocked.Increment(ref notificationVersion);
         signal.Set();
     }
@@ -60,53 +63,64 @@ internal sealed class ReceivePump : IDisposable
         var messageInProgress = false;
         var messageSilenceInterval = TimeSpan.Zero;
 
-        while (active)
+        var waits = quarantineSignal is null ? null : new WaitHandle[] { quarantineSignal, signal };
+        bool Stopping() => !active || quarantineSignal?.WaitOne(0) == true;
+        bool WaitForSignal(TimeSpan timeout) => waits is null
+            ? signal.WaitOne(timeout)
+            : WaitHandle.WaitAny(waits, timeout) != WaitHandle.WaitTimeout;
+
+        try
         {
-            var version = Volatile.Read(ref notificationVersion);
-            if (version == acquiredVersion)
+            while (!Stopping())
             {
-                signal.WaitOne();
-                continue;
-            }
-
-            if (!messageInProgress)
-            {
-                messageSilenceInterval = silenceInterval();
-                if (messageSilenceInterval <= TimeSpan.Zero)
+                var version = Volatile.Read(ref notificationVersion);
+                if (version == acquiredVersion)
                 {
-                    ReportError(new ArgumentOutOfRangeException(nameof(silenceInterval), "Silence interval must be greater than zero."));
-                    messageSilenceInterval = TimeSpan.FromMilliseconds(1);
-                }
-                messageInProgress = true;
-            }
-
-            acquiredVersion = version;
-            try { acquireAvailable(); }
-            catch (Exception e) { ReportError(e); }
-
-            while (active)
-            {
-                var observed = Volatile.Read(ref notificationVersion);
-                if (observed != acquiredVersion)
-                    break;
-
-                if (signal.WaitOne(messageSilenceInterval))
+                    WaitForSignal(Timeout.InfiniteTimeSpan);
                     continue;
-
-                observed = Volatile.Read(ref notificationVersion);
-                if (observed != acquiredVersion)
-                    break;
-
-                if (silenceReportedVersion != acquiredVersion)
-                {
-                    silenceReportedVersion = acquiredVersion;
-                    try { silenceElapsed(); }
-                    catch (Exception e) { ReportError(e); }
                 }
-                messageInProgress = false;
-                break;
+
+                if (!messageInProgress)
+                {
+                    messageSilenceInterval = silenceInterval();
+                    if (messageSilenceInterval <= TimeSpan.Zero)
+                    {
+                        ReportError(new ArgumentOutOfRangeException(nameof(silenceInterval), "Silence interval must be greater than zero."));
+                        messageSilenceInterval = TimeSpan.FromMilliseconds(1);
+                    }
+                    messageInProgress = true;
+                }
+
+                acquiredVersion = version;
+                try { acquireAvailable(); }
+                catch (Exception e) { ReportError(e); }
+
+                while (!Stopping())
+                {
+                    var observed = Volatile.Read(ref notificationVersion);
+                    if (observed != acquiredVersion)
+                        break;
+
+                    if (WaitForSignal(messageSilenceInterval))
+                        continue;
+
+                    if (Stopping()) break;
+                    observed = Volatile.Read(ref notificationVersion);
+                    if (observed != acquiredVersion)
+                        break;
+
+                    if (silenceReportedVersion != acquiredVersion)
+                    {
+                        silenceReportedVersion = acquiredVersion;
+                        try { silenceElapsed(); }
+                        catch (Exception e) { ReportError(e); }
+                    }
+                    messageInProgress = false;
+                    break;
+                }
             }
         }
+        finally { active = false; signal.Dispose(); }
     }
 
     private void ReportError(Exception exception)
@@ -116,13 +130,21 @@ internal sealed class ReceivePump : IDisposable
         catch { }
     }
 
+    // Stop request is independent of worker completion. The worker owns the signal
+    // until it exits, including when an underlying call returns after abandonment.
+    public void RequestStop()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        active = false;
+        try { signal.Set(); } catch (ObjectDisposedException) { }
+    }
+
+    public bool WaitForExit(TimeSpan timeout) =>
+        worker == Thread.CurrentThread || !worker.IsAlive || worker.Join(timeout);
+
     public void Dispose()
     {
-        if (disposed) return;
-        disposed = true;
-        active = false;
-        signal.Set();
+        RequestStop();
         if (worker != Thread.CurrentThread && worker.IsAlive) worker.Join();
-        signal.Dispose();
     }
 }

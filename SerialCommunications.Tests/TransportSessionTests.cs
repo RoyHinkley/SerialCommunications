@@ -61,10 +61,12 @@ public sealed class TransportSessionTests
         Assert.Equal(0, count);
         Assert.Equal(TransportSession.OperationResult.Quarantined, session.Acquire());
 
-        // Quarantine does not prevent one-shot internal resource cleanup.
-        Assert.Equal(TransportSession.OperationResult.Succeeded,
+        Assert.True(session.QuarantineSignal.WaitOne(0));
+        // No transport operation, including cleanup, is admitted after quarantine.
+        Assert.Equal(TransportSession.OperationResult.Quarantined,
             session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
-        Assert.Equal(1, transport.DisposeCalls);
+        Assert.Equal(0, transport.CloseCalls);
+        Assert.Equal(0, transport.DisposeCalls);
     }
 
     [Fact]
@@ -88,6 +90,80 @@ public sealed class TransportSessionTests
         Assert.Equal(TransportSession.OperationResult.Quarantined, session.ReadBytes(new byte[1], 0, 1, out count));
         Assert.Equal(0, count);
         session.Shutdown(TimeSpan.FromSeconds(2), _ => { });
+    }
+
+    [Fact]
+    public async Task Shutdown_waits_for_admitted_write_and_rejects_new_operations()
+    {
+        var transport = new FakeSerialTransport();
+        using var gate = new ManualResetEventSlim(false);
+        transport.WriteGate = gate;
+        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        var write = Task.Run(() => session.WriteBytes([0x41], 0, 1));
+        try
+        {
+            Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            var shutdown = Task.Run(() => session.Shutdown(TimeSpan.FromSeconds(5), _ => { }));
+            Assert.True(SpinWait.SpinUntil(() => session.CurrentPhase == TransportSession.Phase.Shutdown, TimeSpan.FromSeconds(2)));
+            Assert.Equal(TransportSession.OperationResult.Rejected, session.WriteBytes([0x42], 0, 1));
+            Assert.Equal(0, transport.CloseCalls);
+            Assert.Equal(0, transport.DisposeCalls);
+
+            gate.Set();
+            Assert.Equal(TransportSession.OperationResult.Rejected, await write.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(TransportSession.OperationResult.Succeeded, await shutdown.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(1, transport.CloseCalls);
+            Assert.Equal(1, transport.DisposeCalls);
+            Assert.False(session.IsQuarantined);
+        }
+        finally { gate.Set(); await write.WaitAsync(TimeSpan.FromSeconds(2)); }
+    }
+
+    [Fact]
+    public async Task Shutdown_deadline_quarantines_blocked_read_without_transport_cleanup()
+    {
+        var transport = new FakeSerialTransport();
+        using var gate = new ManualResetEventSlim(false);
+        transport.ReadGate = gate;
+        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        var read = Task.Run(() => session.ReadBytes(new byte[1], 0, 1, out _));
+        try
+        {
+            Assert.True(transport.ReadEntered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.Equal(TransportSession.OperationResult.TimedOut, session.Shutdown(TimeSpan.FromMilliseconds(100), _ => { }));
+            Assert.True(session.IsQuarantined);
+            Assert.True(session.QuarantineSignal.WaitOne(0));
+            Assert.Equal(0, transport.CloseCalls);
+            Assert.Equal(0, transport.DisposeCalls);
+            gate.Set();
+            Assert.Equal(TransportSession.OperationResult.Quarantined, await read.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(TransportSession.OperationResult.Quarantined, session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
+            Assert.Equal(0, transport.DisposeCalls);
+        }
+        finally { gate.Set(); await read.WaitAsync(TimeSpan.FromSeconds(2)); }
+    }
+
+    [Fact]
+    public void Late_close_completion_after_deadline_does_not_start_dispose()
+    {
+        var transport = new FakeSerialTransport();
+        using var gate = new ManualResetEventSlim(false);
+        transport.CloseGate = gate;
+        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        try
+        {
+            Assert.Equal(TransportSession.OperationResult.TimedOut, session.Shutdown(TimeSpan.FromSeconds(1), _ => { }));
+            Assert.True(transport.CloseEntered.IsSet);
+            Assert.True(session.IsQuarantined);
+            Assert.Equal(0, transport.DisposeCalls);
+        }
+        finally { gate.Set(); }
+        Assert.True(transport.CloseExited.Wait(TimeSpan.FromSeconds(2)));
+        Assert.False(SpinWait.SpinUntil(() => transport.DisposeCalls != 0, TimeSpan.FromMilliseconds(100)));
+        Assert.Equal(TransportSession.OperationResult.Quarantined, session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
     }
 
     [Fact]

@@ -11,7 +11,7 @@ internal sealed class SerialMessagePipeline : IDisposable
     private readonly MessageDispatchQueue dispatch;
     private readonly SerialReceiveAcquirer acquirer;
     private readonly ReceivePump receivePump;
-    private bool disposed;
+    private int disposed;
 
     public SerialMessagePipeline(
         ISerialTransport transport,
@@ -75,7 +75,7 @@ internal sealed class SerialMessagePipeline : IDisposable
         ArgumentNullException.ThrowIfNull(decoder);
         ArgumentNullException.ThrowIfNull(messageReceived);
         ArgumentNullException.ThrowIfNull(silenceInterval);
-        dispatch = new MessageDispatchQueue(decoder, messageReceived, consumerError, messageDecoded);
+        dispatch = new MessageDispatchQueue(decoder, messageReceived, consumerError, messageDecoded, session.QuarantineSignal);
         acquirer = new SerialReceiveAcquirer(session, bytes =>
         {
             bytesAcquired?.Invoke(bytes);
@@ -85,34 +85,42 @@ internal sealed class SerialMessagePipeline : IDisposable
             () => acquirer.DrainAvailable(),
             dispatch.SilenceElapsed,
             silenceInterval,
-            receiveError);
+            receiveError,
+            session.QuarantineSignal);
     }
 
     /// <summary>Signals transport receive activity without performing receive work on the notification path.</summary>
     public void SignalDataAvailable()
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         receivePump.SignalDataAvailable();
     }
 
     /// <summary>Stages a decoder for adoption immediately after the next completed message.</summary>
     public void StageDecoder(IMessageDecoder decoder, Action? applied = null)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         dispatch.StageDecoder(decoder, applied);
     }
 
     public void Reset()
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         dispatch.Reset();
     }
 
+    public void RequestStop()
+    {
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        receivePump.RequestStop();
+        dispatch.Dispose();
+    }
+
+    public bool WaitForReceiveExit(TimeSpan timeout) => receivePump.WaitForExit(timeout);
+
     public void Dispose()
     {
-        if (disposed) return;
-        disposed = true;
+        RequestStop();
         receivePump.Dispose();
-        dispatch.Dispose();
     }
 }

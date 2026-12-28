@@ -6,11 +6,11 @@ namespace SerialCommunications.Serial;
 /// </summary>
 internal static class ExternalCallGuard
 {
-    internal enum Outcome { Completed, Faulted, TimedOut }
+    internal enum Outcome { Completed, Faulted, TimedOut, Quarantined }
 
     internal readonly record struct Result(Outcome Status, Exception? Exception = null);
 
-    internal static Result Execute(Action operation, TimeSpan timeout, string? threadName = null)
+    internal static Result Execute(Action operation, TimeSpan timeout, string? threadName = null, WaitHandle? quarantineSignal = null)
     {
         ArgumentNullException.ThrowIfNull(operation);
         if (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue)
@@ -30,9 +30,19 @@ internal static class ExternalCallGuard
             Name = threadName ?? "serial_external_call"
         };
 
+        if (quarantineSignal?.WaitOne(0) == true) return new Result(Outcome.Quarantined);
         worker.Start();
-        if (!completion.Task.Wait(timeout))
-            return new Result(Outcome.TimedOut);
+        if (quarantineSignal is null)
+        {
+            if (!completion.Task.Wait(timeout)) return new Result(Outcome.TimedOut);
+        }
+        else
+        {
+            var completed = ((IAsyncResult)completion.Task).AsyncWaitHandle;
+            var signaled = WaitHandle.WaitAny([quarantineSignal, completed], timeout);
+            if (signaled == 0) return new Result(Outcome.Quarantined);
+            if (signaled == WaitHandle.WaitTimeout) return new Result(Outcome.TimedOut);
+        }
 
         var error = completion.Task.Result;
         return error is null

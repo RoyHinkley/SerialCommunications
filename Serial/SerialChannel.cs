@@ -121,7 +121,6 @@ public sealed class SerialChannel : IDisposable
     private readonly ISerialTransportFactory transportFactory;
     private readonly object lifecycleLock = new();
     private readonly object protocolLock = new();
-    private readonly ConcurrentQueue<SerialProtocolSettings> receivedSettings = new();
     private TransportSession? port;
     private SerialMessagePipeline? receivePipeline;
     private volatile bool active;
@@ -147,14 +146,20 @@ public sealed class SerialChannel : IDisposable
         public SerialProtocolSettings ProtocolSettings => Volatile.Read(ref protocolSettings);
         public ConcurrentQueue<byte[]> Queue { get; } = new();
         public AutoResetEvent Signal { get; } = new(false);
+        public ManualResetEvent StopSignal { get; } = new(false);
         public Stopwatch Stopwatch { get; } = new();
         public Thread? Thread { get; set; }
         public bool Active => Volatile.Read(ref active) != 0;
         public bool HaveWork => Volatile.Read(ref transmitting) != 0 || !Queue.IsEmpty;
         public void SetProtocolSettings(SerialProtocolSettings value) => Volatile.Write(ref protocolSettings, value);
         public void SetTransmitting(bool value) => Volatile.Write(ref transmitting, value ? 1 : 0);
-        public void Stop() { Interlocked.Exchange(ref active, 0); Signal.Set(); }
-        public void Dispose() => Signal.Dispose();
+        public void Stop()
+        {
+            Interlocked.Exchange(ref active, 0);
+            try { StopSignal.Set(); } catch (ObjectDisposedException) { }
+            try { Signal.Set(); } catch (ObjectDisposedException) { }
+        }
+        public void Dispose() { Signal.Dispose(); StopSignal.Dispose(); }
     }
 
     private sealed class AcquisitionAttempt(TransportSession transport, bool recovery)
@@ -205,11 +210,12 @@ public sealed class SerialChannel : IDisposable
         ThrowIfDisposed();
         if (command.IsEmpty) return false;
         var session = txSession;
-        if (session is null || !session.Active) return false;
+        if (session is null || !session.Active || session.Transport.IsQuarantined) return false;
         var bytes = command.ToArray();
         ReportTrace($"received Command \"{BinaryDataFormatter.ToEscapedText(bytes)}\"", TraceFlags.Detail);
         session.Queue.Enqueue(bytes);
-        session.Signal.Set();
+        try { session.Signal.Set(); }
+        catch (ObjectDisposedException) when (!session.Active || session.Transport.IsQuarantined) { return false; }
         return Ready;
     }
 
@@ -228,7 +234,8 @@ public sealed class SerialChannel : IDisposable
                 pipeline = receivePipeline;
                 if (pipeline is null) { ApplyProtocolSettings(settings); pendingProtocolSettings = null; return true; }
             }
-            pipeline.StageDecoder(settings.CreateMessageDecoder(), () => ApplyStagedProtocolSettings(settings));
+            var current = port;
+            pipeline.StageDecoder(settings.CreateMessageDecoder(), () => ApplyStagedProtocolSettings(current, settings));
         }
         return true;
     }
@@ -294,12 +301,11 @@ public sealed class SerialChannel : IDisposable
 
     private void OnSessionQuarantined(TransportSession session, string reason)
     {
+        // Wake maintenance before invoking arbitrary diagnostic subscribers.
+        if (ReferenceEquals(port, session) && ConnectionRequested && !disposed &&
+            ConnectionState == SerialConnectionState.Connected)
+            try { recoverySignal.Set(); } catch (ObjectDisposedException) { }
         ReportError($"transport session quarantined: {reason}");
-        // Recovery policy remains in SerialChannel. During explicit shutdown the
-        // quarantine is diagnostic only; a replacement is not requested.
-        if (!ReferenceEquals(port, session) || !ConnectionRequested || disposed ||
-            ConnectionState != SerialConnectionState.Connected) return;
-        recoverySignal.Set();
     }
 
     private void AcquireTransport(AcquisitionAttempt attempt)
@@ -449,7 +455,17 @@ public sealed class SerialChannel : IDisposable
                         {
                             var current = port;
                             if (current is null) continue;
+                            if (current.IsQuarantined)
+                            {
+                                HandleTransportUnavailable();
+                                continue;
+                            }
                             var status = current.GetAvailability(out var isAvailable);
+                            if (status == TransportSession.OperationResult.Quarantined)
+                            {
+                                HandleTransportUnavailable();
+                                continue;
+                            }
                             if (status != TransportSession.OperationResult.Succeeded)
                             {
                                 ReportError($"transport availability query {status}: {current.LastFailure?.Message}");
@@ -511,17 +527,20 @@ public sealed class SerialChannel : IDisposable
 
     private void CreateCommsSession()
     {
-        txSession = new TxSession(port!, protocolSettings);
+        var current = port!;
+        txSession = new TxSession(current, protocolSettings);
         lastSignalState = null;
         rxSw.Reset();
-        while (receivedSettings.TryDequeue(out _)) { }
+        var receivedSettings = new ConcurrentQueue<SerialProtocolSettings>();
+        bool IsCurrent() => ReferenceEquals(port, current) && !current.IsQuarantined;
         receivePipeline = new SerialMessagePipeline(
-            port!, protocolSettings.CreateMessageDecoder(), HandleDecodedMessage,
+            current, protocolSettings.CreateMessageDecoder(),
+            message => { if (IsCurrent()) HandleDecodedMessage(message, receivedSettings); },
             () => TimeSpan.FromMilliseconds(Math.Max(1, MaximumMillisecondsSilenceInMessage)),
-            e => ReportError($"receive exception: {e}"),
-            e => ReportError($"receive consumer exception: {e}"),
-            OnBytesAcquired,
-            _ => receivedSettings.Enqueue(protocolSettings));
+            e => { if (IsCurrent()) ReportError($"receive exception: {e}"); },
+            e => { if (IsCurrent()) ReportError($"receive consumer exception: {e}"); },
+            bytes => { if (IsCurrent()) OnBytesAcquired(bytes); },
+            _ => { if (IsCurrent()) receivedSettings.Enqueue(protocolSettings); });
     }
 
     private Thread StartThread(ThreadStart action, string role)
@@ -539,7 +558,7 @@ public sealed class SerialChannel : IDisposable
 
         var pipeline = receivePipeline;
         receivePipeline = null;
-        pipeline?.Dispose();
+        pipeline?.RequestStop();
 
         var p = port;
         port = null;
@@ -554,6 +573,12 @@ public sealed class SerialChannel : IDisposable
                 success = false;
         }
 
+        if (pipeline is not null && !pipeline.WaitForReceiveExit(WorkerJoinTimeout))
+        {
+            success = false;
+            ReportError($"receive worker did not stop within {WorkerJoinTimeout.TotalMilliseconds:0} ms; abandoning isolated old pipeline.");
+        }
+
         if (session is not null)
         {
             var joined = JoinWorker(session.Thread, WorkerJoinTimeout);
@@ -564,7 +589,6 @@ public sealed class SerialChannel : IDisposable
             }
         }
         lock (protocolLock) pendingProtocolSettings = null;
-        while (receivedSettings.TryDequeue(out _)) { }
         return success;
     }
 
@@ -582,7 +606,9 @@ public sealed class SerialChannel : IDisposable
             var millisecondsBetweenMessages = -1;
             var millisecondsBetweenBytes = -1;
             session.Stopwatch.Restart();
-            while (session.Active)
+            WaitHandle[] idleWaits = [session.Transport.QuarantineSignal, session.Signal, session.StopSignal];
+            WaitHandle[] pacingWaits = [session.Transport.QuarantineSignal, session.StopSignal];
+            while (session.Active && !session.Transport.IsQuarantined)
             {
                 if (offset < tx.Length)
                 {
@@ -595,15 +621,15 @@ public sealed class SerialChannel : IDisposable
                                 var status = session.Transport.WriteBytes(tx, 0, tx.Length);
                                 if (status != TransportSession.OperationResult.Succeeded)
                                 {
-                                    if (!session.Active) break;
+                                    if (!session.Active || session.Transport.IsQuarantined) break;
                                     throw new IOException($"transmit operation {status}: {session.Transport.LastFailure?.Message}");
                                 }
-                                if (!session.Active) break;
+                                if (!session.Active || session.Transport.IsQuarantined) break;
                                 session.Stopwatch.Restart(); offset = tx.Length;
                                 Telemetry.RecordMessageTransmitted();
                                 ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(tx)}");
                             }
-                            else Thread.Sleep(1);
+                            else WaitHandle.WaitAny(pacingWaits, 1);
                         }
                         else if (session.Stopwatch.Elapsed.TotalMilliseconds >= millisecondsBetweenBytes)
                         {
@@ -611,11 +637,11 @@ public sealed class SerialChannel : IDisposable
                             var status = session.Transport.WriteBytes(tx, offset, 1);
                             if (status != TransportSession.OperationResult.Succeeded)
                             {
-                                if (!session.Active) break;
+                                if (!session.Active || session.Transport.IsQuarantined) break;
                                 throw new IOException($"transmit operation {status}: {session.Transport.LastFailure?.Message}");
                             }
                             offset++;
-                            if (!session.Active) break;
+                            if (!session.Active || session.Transport.IsQuarantined) break;
                             session.Stopwatch.Restart();
                             if (offset == tx.Length)
                             {
@@ -623,13 +649,13 @@ public sealed class SerialChannel : IDisposable
                                 ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(tx)}");
                             }
                         }
-                        else Thread.Sleep(1);
+                        else WaitHandle.WaitAny(pacingWaits, 1);
                     }
                     catch (Exception e)
                     {
                         if (!session.Active) break;
                         ReportError($"transmit exception: {e}");
-                        Thread.Sleep(Math.Max(20, millisecondsBetweenMessages));
+                        WaitHandle.WaitAny(pacingWaits, Math.Max(20, millisecondsBetweenMessages));
                     }
                 }
                 else
@@ -644,7 +670,7 @@ public sealed class SerialChannel : IDisposable
                         tx = settings.EncodeFrame(command);
                         session.SetTransmitting(true);
                     }
-                    else session.Signal.WaitOne(1000);
+                    else WaitHandle.WaitAny(idleWaits, 1000);
                 }
             }
         }
@@ -652,6 +678,7 @@ public sealed class SerialChannel : IDisposable
         finally
         {
             session.SetTransmitting(false);
+            session.Stop();
             session.Dispose();
             ReportTrace("ending Transmit thread.", TraceFlags.Detail);
         }
@@ -665,7 +692,7 @@ public sealed class SerialChannel : IDisposable
         ReportTrace($"Acquired: {BinaryDataFormatter.ToHexBytes(bytes.Span)}", TraceFlags.Detail);
     }
 
-    private void HandleDecodedMessage(DecodedMessage message)
+    private void HandleDecodedMessage(DecodedMessage message, ConcurrentQueue<SerialProtocolSettings> receivedSettings)
     {
         if (!receivedSettings.TryDequeue(out var settings)) settings = protocolSettings;
         var data = ReceivedDataAdapter.Create(message, settings);
@@ -689,11 +716,11 @@ public sealed class SerialChannel : IDisposable
         DispatchData(data);
     }
 
-    private void ApplyStagedProtocolSettings(SerialProtocolSettings settings)
+    private void ApplyStagedProtocolSettings(TransportSession? current, SerialProtocolSettings settings)
     {
         lock (protocolLock)
         {
-            if (pendingProtocolSettings != settings) return;
+            if (!ReferenceEquals(port, current) || current?.IsQuarantined == true || pendingProtocolSettings != settings) return;
             ApplyProtocolSettings(settings); pendingProtocolSettings = null;
         }
         ReportTrace("applied staged protocol settings at message boundary.", TraceFlags.Detail);
