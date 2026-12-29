@@ -33,9 +33,14 @@ internal sealed class ReceivePump : IDisposable
 
     internal static Func<TimeSpan> FixedSilenceInterval(TimeSpan silenceInterval)
     {
-        if (silenceInterval <= TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(silenceInterval), "Silence interval must be greater than zero.");
+        ValidateSilenceInterval(silenceInterval);
         return () => silenceInterval;
+    }
+
+    private static void ValidateSilenceInterval(TimeSpan interval)
+    {
+        if (interval <= TimeSpan.Zero || interval.TotalMilliseconds > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(interval), "Silence interval must be positive and within the wait-handle timeout range.");
     }
 
     public ReceivePump(
@@ -68,8 +73,10 @@ internal sealed class ReceivePump : IDisposable
     public void SignalDataAvailable()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        if (!active) return; // The quarantined worker may already have exited.
         Interlocked.Increment(ref notificationVersion);
-        signal.Set();
+        try { signal.Set(); }
+        catch (ObjectDisposedException) when (!active) { /* A late notification raced worker exit. */ }
     }
 
     private void Run()
@@ -98,15 +105,20 @@ internal sealed class ReceivePump : IDisposable
 
                 if (!messageInProgress)
                 {
-                    messageSilenceInterval = silenceInterval();
-                    if (messageSilenceInterval <= TimeSpan.Zero)
+                    try
                     {
-                        ReportError(new ArgumentOutOfRangeException(nameof(silenceInterval), "Silence interval must be greater than zero."));
+                        messageSilenceInterval = silenceInterval();
+                        ValidateSilenceInterval(messageSilenceInterval);
+                    }
+                    catch (Exception e)
+                    {
+                        ReportError(e);
                         messageSilenceInterval = TimeSpan.FromMilliseconds(1);
                     }
                     messageInProgress = true;
                 }
 
+                if (Stopping()) break;
                 acquiredVersion = version;
                 try { acquireAvailable(); }
                 catch (Exception e) { ReportError(e); }
@@ -155,12 +167,15 @@ internal sealed class ReceivePump : IDisposable
         try { signal.Set(); } catch (ObjectDisposedException) { }
     }
 
-    public bool WaitForExit(TimeSpan timeout) =>
-        worker == Thread.CurrentThread || !worker.IsAlive || worker.Join(timeout);
-
-    public void Dispose()
+    /// <summary>Observes actual worker termination within a finite timeout; does not cancel an outstanding callback.</summary>
+    public bool WaitForExit(TimeSpan timeout)
     {
-        RequestStop();
-        if (worker != Thread.CurrentThread && worker.IsAlive) worker.Join();
+        if (timeout < TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(timeout));
+        return !worker.IsAlive || (worker != Thread.CurrentThread && worker.Join(timeout));
     }
+
+    /// <summary>Requests cooperative stop without waiting for an outstanding callback.</summary>
+    /// <remarks>The worker releases its signal on exit. A caller that requires confirmation uses a bounded <see cref="WaitForExit"/>.</remarks>
+    public void Dispose() => RequestStop();
 }

@@ -8,66 +8,47 @@ namespace SerialCommunications.Serial;
 /// </remarks>
 internal sealed class SerialReceiveAcquirer
 {
-    private readonly Func<int> bytesToRead;
-    private readonly Func<byte[], int, int, int> read;
+    private readonly TransportSession session;
     private readonly Action<ReadOnlyMemory<byte>> bytesAcquired;
     private readonly byte[] buffer;
-
-    public SerialReceiveAcquirer(
-        ISerialTransport transport,
-        Action<ReadOnlyMemory<byte>> bytesAcquired,
-        int bufferSize = 4096)
-    {
-        ArgumentNullException.ThrowIfNull(transport);
-        bytesToRead = () => transport.BytesToRead;
-        read = transport.Read;
-        this.bytesAcquired = bytesAcquired ?? throw new ArgumentNullException(nameof(bytesAcquired));
-        if (bufferSize <= 0) throw new ArgumentOutOfRangeException(nameof(bufferSize));
-        buffer = new byte[bufferSize];
-    }
 
     public SerialReceiveAcquirer(
         TransportSession session,
         Action<ReadOnlyMemory<byte>> bytesAcquired,
         int bufferSize = 4096)
     {
-        ArgumentNullException.ThrowIfNull(session);
+        this.session = session ?? throw new ArgumentNullException(nameof(session));
         this.bytesAcquired = bytesAcquired ?? throw new ArgumentNullException(nameof(bytesAcquired));
         if (bufferSize <= 0) throw new ArgumentOutOfRangeException(nameof(bufferSize));
         buffer = new byte[bufferSize];
-        bytesToRead = () =>
-        {
-            var status = session.GetBytesToRead(out var count);
-            if (status != TransportSession.OperationResult.Succeeded)
-                throw new IOException($"Receive availability query {status}: {session.LastFailure?.Message}");
-            return count;
-        };
-        read = (data, offset, count) =>
-        {
-            var status = session.ReadBytes(data, offset, count, out var received);
-            if (status != TransportSession.OperationResult.Succeeded)
-                throw new IOException($"Receive operation {status}: {session.LastFailure?.Message}");
-            return received;
-        };
     }
 
-    /// <summary>Drains all bytes currently reported available, reading no more than one buffer at a time.</summary>
-    public int DrainAvailable()
+    /// <summary>Drains currently available bytes in bounded blocks until empty, stopped, or quarantined.</summary>
+    /// <remarks>The owner may request stop independently of session retirement. An already admitted read may return
+    /// afterward; its bytes are not forwarded when stop is observed.</remarks>
+    public int DrainAvailable(Func<bool>? stopRequested = null)
     {
+        bool Stopping() => session.IsQuarantined || stopRequested?.Invoke() == true;
+
         var total = 0;
-        while (true)
+        while (!Stopping())
         {
-            var available = bytesToRead();
-            if (available <= 0) return total;
+            var status = session.GetBytesToRead(out var available);
+            if (Stopping() || status == TransportSession.OperationResult.Rejected) break;
+            if (status != TransportSession.OperationResult.Succeeded)
+                throw new IOException($"Receive availability query {status}: {session.LastFailure?.Message}");
+            if (available <= 0) break;
 
             var requested = Math.Min(available, buffer.Length);
-            var bytesRead = read(buffer, 0, requested);
-            if (bytesRead <= 0) return total;
-            if (bytesRead > requested)
-                throw new InvalidOperationException($"Transport returned {bytesRead} bytes after a {requested}-byte read request.");
+            status = session.ReadBytes(buffer, 0, requested, out var bytesRead);
+            if (Stopping() || status == TransportSession.OperationResult.Rejected) break;
+            if (status != TransportSession.OperationResult.Succeeded)
+                throw new IOException($"Receive operation {status}: {session.LastFailure?.Message}");
+            if (bytesRead <= 0) break;
 
             total += bytesRead;
             bytesAcquired(buffer.AsMemory(0, bytesRead));
         }
+        return total;
     }
 }

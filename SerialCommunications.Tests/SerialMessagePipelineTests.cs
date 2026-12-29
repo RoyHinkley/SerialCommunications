@@ -8,20 +8,59 @@ public sealed class SerialMessagePipelineTests
     [Fact]
     public void Invalid_fixed_silence_interval_is_rejected_during_construction()
     {
+        using var owned = new AcquiredFakeSession();
         Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new SerialMessagePipeline(new FakeSerialTransport(), SerialProtocolSettings.None().CreateMessageDecoder(),
+            new SerialMessagePipeline(owned.Session, SerialProtocolSettings.None().CreateMessageDecoder(),
                 _ => { }, TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task Dispose_releases_caller_while_receive_is_outstanding_and_drops_late_bytes()
+    {
+        var deadlines = new TransportSession.MediationTimeouts(TimeSpan.FromSeconds(5),
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2));
+        using var owned = new AcquiredFakeSession(deadlines);
+        using var release = new ManualResetEventSlim(false);
+        owned.Transport.ReadGate = release;
+        owned.Transport.EnqueueReceived(0x11, 0x03);
+        var delivered = 0;
+        var acquired = 0;
+        using var pipeline = new SerialMessagePipeline(
+            owned.Session, SerialProtocolSettings.None(FrameLayout.PE, end: [0x03]).CreateMessageDecoder(),
+            _ => Interlocked.Increment(ref delivered), TimeSpan.FromMilliseconds(100),
+            bytesAcquired: _ => Interlocked.Increment(ref acquired));
+
+        try
+        {
+            pipeline.SignalDataAvailable();
+            Assert.True(owned.Transport.ReadEntered.Wait(TimeSpan.FromSeconds(2)));
+            await Task.Run(pipeline.Dispose).WaitAsync(TimeSpan.FromSeconds(1));
+            Assert.False(pipeline.WaitForReceiveExit(TimeSpan.Zero));
+            Assert.Equal(0, owned.Transport.CloseCalls);
+            Assert.Equal(0, owned.Transport.DisposeCalls);
+        }
+        finally
+        {
+            release.Set();
+            Assert.True(pipeline.WaitForReceiveExit(TimeSpan.FromSeconds(2)));
+        }
+
+        Assert.Equal(1, owned.Transport.ReadCalls);
+        Assert.Equal(0, Volatile.Read(ref acquired));
+        Assert.Equal(0, Volatile.Read(ref delivered));
+        Assert.False(owned.Session.IsQuarantined);
     }
 
     [Fact]
     public void Transport_notification_flows_through_acquisition_decoding_and_dispatch()
     {
-        var transport = new FakeSerialTransport();
+        using var owned = new AcquiredFakeSession();
+        var transport = owned.Transport;
         var settings = SerialProtocolSettings.None(FrameLayout.PE, end: [0x03]);
         using var delivered = new ManualResetEventSlim();
         DecodedMessage? received = null;
         using var pipeline = new SerialMessagePipeline(
-            transport,
+            owned.Session,
             settings.CreateMessageDecoder(),
             message => { received = message; delivered.Set(); },
             TimeSpan.FromMilliseconds(100));
@@ -40,12 +79,13 @@ public sealed class SerialMessagePipelineTests
     [Fact]
     public void Silence_is_reported_to_layout_aware_decoder_after_acquisition()
     {
-        var transport = new FakeSerialTransport();
+        using var owned = new AcquiredFakeSession();
+        var transport = owned.Transport;
         var settings = SerialProtocolSettings.None(FrameLayout.P);
         using var delivered = new ManualResetEventSlim();
         DecodedMessage? received = null;
         using var pipeline = new SerialMessagePipeline(
-            transport,
+            owned.Session,
             settings.CreateMessageDecoder(),
             message => { received = message; delivered.Set(); },
             TimeSpan.FromMilliseconds(25));
@@ -63,7 +103,8 @@ public sealed class SerialMessagePipelineTests
     [Fact]
     public void Aeon_PCE_settings_run_end_to_end_through_composed_pipeline()
     {
-        var transport = new FakeSerialTransport();
+        using var owned = new AcquiredFakeSession();
+        var transport = owned.Transport;
         var options = new CrcOptions
         {
             Polynomial = 0xA001,
@@ -79,7 +120,7 @@ public sealed class SerialMessagePipelineTests
         using var delivered = new ManualResetEventSlim();
         DecodedMessage? received = null;
         using var pipeline = new SerialMessagePipeline(
-            transport,
+            owned.Session,
             settings.CreateMessageDecoder(),
             message => { received = message; delivered.Set(); },
             TimeSpan.FromMilliseconds(25));

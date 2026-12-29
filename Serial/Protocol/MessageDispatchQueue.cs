@@ -175,6 +175,9 @@ internal sealed class MessageDispatchQueue : IDisposable
         if (!active || quarantineSignal?.WaitOne(0) == true) return;
 
         queue.Enqueue(message);
+        // Stop may have cleared the backlog just before this enqueue. Do not retain a
+        // message that raced the final clear, even if the dispatch worker is already gone.
+        if (Stopping) { queue.Clear(); return; }
         try { signal.Set(); } catch (ObjectDisposedException) when (!active) { }
     }
 

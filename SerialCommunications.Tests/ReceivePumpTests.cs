@@ -4,11 +4,72 @@ namespace SerialCommunications.Tests;
 
 public sealed class ReceivePumpTests
 {
-    [Fact]
-    public void Invalid_fixed_silence_interval_is_rejected_during_construction()
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    [InlineData(2147483648L)]
+    public void Invalid_fixed_silence_interval_is_rejected_during_construction(long milliseconds)
     {
         Assert.Throws<ArgumentOutOfRangeException>(() =>
-            new ReceivePump(() => { }, () => { }, TimeSpan.Zero));
+            new ReceivePump(() => { }, () => { }, TimeSpan.FromMilliseconds(milliseconds)));
+    }
+
+    [Fact]
+    public async Task Dispose_does_not_join_a_blocked_acquisition_and_late_exit_is_observable()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var pump = new ReceivePump(
+            () => { entered.TrySetResult(); release.Task.GetAwaiter().GetResult(); },
+            () => { },
+            TimeSpan.FromSeconds(1));
+
+        try
+        {
+            pump.SignalDataAvailable();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await Task.Run(pump.Dispose).WaitAsync(TimeSpan.FromSeconds(1));
+            Assert.False(pump.WaitForExit(TimeSpan.Zero));
+            Assert.Throws<ObjectDisposedException>(pump.SignalDataAvailable);
+            Assert.Throws<ArgumentOutOfRangeException>(() => pump.WaitForExit(Timeout.InfiniteTimeSpan));
+        }
+        finally
+        {
+            release.TrySetResult();
+            Assert.True(pump.WaitForExit(TimeSpan.FromSeconds(2)));
+        }
+    }
+
+    [Fact]
+    public void Quarantine_releases_idle_wait_and_late_notification_is_harmless()
+    {
+        using var quarantine = new ManualResetEvent(false);
+        var acquired = 0;
+        using var pump = new ReceivePump(
+            () => Interlocked.Increment(ref acquired), () => { }, () => TimeSpan.FromSeconds(1),
+            quarantineSignal: quarantine);
+        quarantine.Set();
+
+        Assert.True(pump.WaitForExit(TimeSpan.FromSeconds(2)));
+        pump.SignalDataAvailable(); // Quarantine is not explicit disposal.
+        Assert.Equal(0, Volatile.Read(ref acquired));
+    }
+
+    [Fact]
+    public void Invalid_dynamic_interval_reports_error_without_terminating_worker()
+    {
+        using var acquired = new ManualResetEventSlim();
+        using var error = new ManualResetEventSlim();
+        using var pump = new ReceivePump(
+            () => acquired.Set(), () => { },
+            () => throw new InvalidOperationException("silence interval provider failed"),
+            _ => error.Set());
+        pump.SignalDataAvailable();
+
+        Assert.True(error.Wait(TimeSpan.FromSeconds(2)));
+        Assert.True(acquired.Wait(TimeSpan.FromSeconds(2)));
+        pump.Dispose();
+        Assert.True(pump.WaitForExit(TimeSpan.FromSeconds(2)));
     }
 
     [Fact]
@@ -26,6 +87,8 @@ public sealed class ReceivePumpTests
         Assert.True(signalTask.Wait(TimeSpan.FromSeconds(1)));
         Assert.True(entered.Wait(TimeSpan.FromSeconds(1)));
         release.Set();
+        pump.Dispose();
+        Assert.True(pump.WaitForExit(TimeSpan.FromSeconds(2)));
     }
 
     [Fact]
@@ -53,6 +116,8 @@ public sealed class ReceivePumpTests
         Assert.True(secondEntered.Wait(TimeSpan.FromSeconds(1)));
         Thread.Sleep(50);
         Assert.Equal(2, Volatile.Read(ref acquisitions));
+        pump.Dispose();
+        Assert.True(pump.WaitForExit(TimeSpan.FromSeconds(2)));
     }
 
     [Fact]
@@ -82,6 +147,8 @@ public sealed class ReceivePumpTests
         Assert.True(silence.Wait(TimeSpan.FromMilliseconds(500)));
         Thread.Sleep(150);
         Assert.Equal(1, Volatile.Read(ref silences));
+        pump.Dispose();
+        Assert.True(pump.WaitForExit(TimeSpan.FromSeconds(2)));
     }
 
     [Fact]
@@ -106,6 +173,8 @@ public sealed class ReceivePumpTests
 
         Assert.True(recovered.Wait(TimeSpan.FromSeconds(1)));
         Assert.Equal(1, Volatile.Read(ref errors));
+        pump.Dispose();
+        Assert.True(pump.WaitForExit(TimeSpan.FromSeconds(2)));
     }
 
     [Fact]
@@ -115,5 +184,6 @@ public sealed class ReceivePumpTests
         pump.Dispose();
 
         Assert.Throws<ObjectDisposedException>(pump.SignalDataAvailable);
+        Assert.True(pump.WaitForExit(TimeSpan.FromSeconds(2)));
     }
 }

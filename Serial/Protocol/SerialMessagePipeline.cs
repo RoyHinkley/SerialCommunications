@@ -14,7 +14,7 @@ internal sealed class SerialMessagePipeline : IDisposable
     private int disposed;
 
     public SerialMessagePipeline(
-        ISerialTransport transport,
+        TransportSession session,
         IMessageDecoder decoder,
         Action<DecodedMessage> messageReceived,
         TimeSpan silenceInterval,
@@ -23,44 +23,9 @@ internal sealed class SerialMessagePipeline : IDisposable
         Action<ReadOnlyMemory<byte>>? bytesAcquired = null,
         Action<DecodedMessage>? messageDecoded = null,
         int acquisitionBufferSize = 4096)
-        : this(transport, decoder, messageReceived, ReceivePump.FixedSilenceInterval(silenceInterval), receiveError, consumerError, bytesAcquired, messageDecoded, acquisitionBufferSize)
+        : this(session, decoder, messageReceived, ReceivePump.FixedSilenceInterval(silenceInterval),
+            receiveError, consumerError, bytesAcquired, messageDecoded, acquisitionBufferSize)
     {
-    }
-
-    public SerialMessagePipeline(
-        ISerialTransport transport,
-        IMessageDecoder decoder,
-        Action<DecodedMessage> messageReceived,
-        Func<TimeSpan> silenceInterval,
-        Action<Exception>? receiveError = null,
-        Action<Exception>? consumerError = null,
-        Action<ReadOnlyMemory<byte>>? bytesAcquired = null,
-        Action<DecodedMessage>? messageDecoded = null,
-        int acquisitionBufferSize = 4096)
-    {
-        ArgumentNullException.ThrowIfNull(transport);
-        ArgumentNullException.ThrowIfNull(decoder);
-        ArgumentNullException.ThrowIfNull(messageReceived);
-        ArgumentNullException.ThrowIfNull(silenceInterval);
-
-        dispatch = new MessageDispatchQueue(decoder, messageReceived, consumerError, messageDecoded);
-        try
-        {
-            acquirer = new SerialReceiveAcquirer(
-                transport,
-                bytes => dispatch.ConsumeAcquired(bytes, bytesAcquired),
-                acquisitionBufferSize);
-            receivePump = new ReceivePump(
-                () => acquirer.DrainAvailable(),
-                dispatch.SilenceElapsed,
-                silenceInterval,
-                receiveError);
-        }
-        catch
-        {
-            dispatch.Dispose();
-            throw;
-        }
     }
 
     /// <summary>Production receive pipeline using the session status-returning I/O API.</summary>
@@ -86,8 +51,9 @@ internal sealed class SerialMessagePipeline : IDisposable
         {
             acquirer = new SerialReceiveAcquirer(session,
                 bytes => dispatch.ConsumeAcquired(bytes, bytesAcquired), acquisitionBufferSize);
+            Func<bool> stopRequested = () => Volatile.Read(ref disposed) != 0;
             receivePump = new ReceivePump(
-                () => acquirer.DrainAvailable(),
+                () => acquirer.DrainAvailable(stopRequested),
                 dispatch.SilenceElapsed,
                 silenceInterval,
                 receiveError,
@@ -130,9 +96,8 @@ internal sealed class SerialMessagePipeline : IDisposable
 
     public bool WaitForReceiveExit(TimeSpan timeout) => receivePump.WaitForExit(timeout);
 
-    public void Dispose()
-    {
-        RequestStop();
-        receivePump.Dispose();
-    }
+    /// <summary>Requests stop without waiting for receive acquisition or consumer callbacks.</summary>
+    /// <remarks>The session owner controls transport shutdown and uses <see cref="WaitForReceiveExit"/> when
+    /// termination must be confirmed within a bounded interval.</remarks>
+    public void Dispose() => RequestStop();
 }

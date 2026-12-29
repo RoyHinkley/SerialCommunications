@@ -7,10 +7,11 @@ public sealed class SerialReceiveAcquirerTests
     [Fact]
     public void Drain_reads_only_bytes_reported_available()
     {
-        var transport = new FakeSerialTransport();
+        using var owned = new AcquiredFakeSession();
+        var transport = owned.Transport;
         transport.EnqueueReceived(0x10, 0x20, 0x30);
         var chunks = new List<byte[]>();
-        var acquirer = new SerialReceiveAcquirer(transport, bytes => chunks.Add(bytes.ToArray()));
+        var acquirer = new SerialReceiveAcquirer(owned.Session, bytes => chunks.Add(bytes.ToArray()));
 
         var total = acquirer.DrainAvailable();
 
@@ -24,10 +25,11 @@ public sealed class SerialReceiveAcquirerTests
     [Fact]
     public void Drain_uses_bounded_blocks_until_transport_is_empty()
     {
-        var transport = new FakeSerialTransport();
+        using var owned = new AcquiredFakeSession();
+        var transport = owned.Transport;
         transport.EnqueueReceived(Enumerable.Range(0, 10).Select(i => (byte)i).ToArray());
         var chunks = new List<byte[]>();
-        var acquirer = new SerialReceiveAcquirer(transport, bytes => chunks.Add(bytes.ToArray()), bufferSize: 4);
+        var acquirer = new SerialReceiveAcquirer(owned.Session, bytes => chunks.Add(bytes.ToArray()), bufferSize: 4);
 
         var total = acquirer.DrainAvailable();
 
@@ -42,8 +44,9 @@ public sealed class SerialReceiveAcquirerTests
     [Fact]
     public void Empty_transport_does_not_issue_a_blocking_read()
     {
-        var transport = new FakeSerialTransport();
-        var acquirer = new SerialReceiveAcquirer(transport, _ => throw new InvalidOperationException());
+        using var owned = new AcquiredFakeSession();
+        var transport = owned.Transport;
+        var acquirer = new SerialReceiveAcquirer(owned.Session, _ => throw new InvalidOperationException());
 
         var total = acquirer.DrainAvailable();
 
@@ -52,12 +55,32 @@ public sealed class SerialReceiveAcquirerTests
     }
 
     [Fact]
+    public void Drain_stops_at_a_block_boundary_even_when_bytes_remain()
+    {
+        using var owned = new AcquiredFakeSession();
+        owned.Transport.EnqueueReceived(1, 2, 3, 4);
+        var stop = false;
+        var chunks = new List<byte[]>();
+        var acquirer = new SerialReceiveAcquirer(owned.Session, bytes =>
+        {
+            chunks.Add(bytes.ToArray());
+            stop = true;
+        }, bufferSize: 2);
+
+        Assert.Equal(2, acquirer.DrainAvailable(() => stop));
+        Assert.Equal(new byte[] { 1, 2 }, Assert.Single(chunks));
+        Assert.Equal(1, owned.Transport.ReadCalls);
+        Assert.Equal(2, owned.Transport.BytesToRead);
+    }
+
+    [Fact]
     public void Consumer_runs_synchronously_before_reusable_buffer_is_overwritten()
     {
-        var transport = new FakeSerialTransport();
+        using var owned = new AcquiredFakeSession();
+        var transport = owned.Transport;
         transport.EnqueueReceived(1, 2, 3, 4, 5, 6);
         var chunks = new List<byte[]>();
-        var acquirer = new SerialReceiveAcquirer(transport, bytes => chunks.Add(bytes.ToArray()), bufferSize: 3);
+        var acquirer = new SerialReceiveAcquirer(owned.Session, bytes => chunks.Add(bytes.ToArray()), bufferSize: 3);
 
         acquirer.DrainAvailable();
 
