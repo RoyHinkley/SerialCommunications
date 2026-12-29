@@ -287,7 +287,11 @@ public sealed class SerialChannelSemanticsTests
         Assert.Equal(0, channel.Telemetry.MessagesTransmitted);
         Assert.True(SpinWait.SpinUntil(() => errors.Count(entry =>
             entry.Contains("command abandoned without retry", StringComparison.Ordinal)) == 2, TimeSpan.FromSeconds(2)));
-        Assert.All(errors, error => Assert.Contains("write failed", error));
+        Assert.All(errors, error =>
+        {
+            Assert.Contains("write failed", error);
+            Assert.Contains(error, traces);
+        });
         Assert.DoesNotContain(traces, entry => entry.Contains("Transmit: ", StringComparison.Ordinal));
 
         // Any retry is a new, explicit command from the consumer.

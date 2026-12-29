@@ -82,10 +82,11 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Reports a snapshot of changed modem/control signal state; rapidly repeated pin notifications may coalesce before sampling.</summary>
     public event Action<SerialSignalState>? SignalsChanged;
 
-    /// <summary>Human-readable operational and diagnostic trace stream.</summary>
+    /// <summary>Human-readable operational and diagnostic trace stream, including all reported channel errors.</summary>
     public event Action<string, TraceFlags>? Trace;
 
-    /// <summary>Reports communications-layer errors and rejected operations without throwing them through worker threads.</summary>
+    /// <summary>Separate notification of communications-layer errors and rejected operations reported as errors.</summary>
+    /// <remarks>These same error messages also appear in <see cref="Trace"/>; log only once if subscribing to both.</remarks>
     public event Action<string>? Error;
 
     /// <summary>Elapsed milliseconds since the current transmit session's last returned write attempt or session start.</summary>
@@ -165,7 +166,8 @@ public sealed class SerialChannel : IDisposable
     private string? recoveryFailureSignature;
     private int repeatedRecoveryFailures;
 
-    internal sealed class TxSession(TransportSession transport, SerialProtocolSettings protocolSettings) : IDisposable
+    internal sealed class TxSession(TransportSession transport, SerialProtocolSettings protocolSettings,
+        Action<string, TraceFlags>? reportTrace = null) : IDisposable
     {
         private readonly object gate = new();
         private readonly record struct PendingCommand(byte[] Payload, TaskCompletionSource<TransmissionResult>? Completion);
@@ -192,7 +194,8 @@ public sealed class SerialChannel : IDisposable
         public bool HaveWork => Active && !Transport.IsQuarantined && Volatile.Read(ref outstanding) != 0;
         public void SetProtocolSettings(SerialProtocolSettings value) => Volatile.Write(ref protocolSettings, value);
 
-        public bool TryEnqueue(byte[] command, TaskCompletionSource<TransmissionResult>? completion = null)
+        public bool TryEnqueue(byte[] command, TaskCompletionSource<TransmissionResult>? completion = null,
+            string? admissionTrace = null)
         {
             lock (gate)
             {
@@ -201,6 +204,9 @@ public sealed class SerialChannel : IDisposable
                 if (completion is not null) (queuedCompletions ??= []).Add(completion);
                 idleSignal.Reset();
                 Volatile.Write(ref outstanding, outstanding + 1);
+                // This internal reporter only queues a notification; no subscriber runs under gate.
+                // Queue admission evidence before the worker can take this command.
+                if (admissionTrace is not null) reportTrace?.Invoke(admissionTrace, TraceFlags.Detail);
                 Signal.Set();
                 return true;
             }
@@ -291,6 +297,8 @@ public sealed class SerialChannel : IDisposable
             HashSet<TaskCompletionSource<TransmissionResult>>? abandoned;
             TaskCompletionSource<TransmissionResult>? activeCompletion;
             TransmissionResult activeResult, queuedResult;
+            int queuedCount;
+            bool hadActive;
             lock (gate)
             {
                 if (!Active) return;
@@ -298,6 +306,8 @@ public sealed class SerialChannel : IDisposable
                 var status = Transport.IsQuarantined ? TransmissionStatus.Quarantined : TransmissionStatus.Abandoned;
                 activeResult = new(status, writeRequested);
                 queuedResult = new(status, false);
+                queuedCount = queue!.Count;
+                hadActive = inProgress.HasValue;
                 activeCompletion = inProgress?.Completion;
                 abandoned = queuedCompletions;
                 inProgress = null;
@@ -307,6 +317,12 @@ public sealed class SerialChannel : IDisposable
                 Volatile.Write(ref outstanding, 0);
                 StopSignal.Set();
                 Signal.Set();
+
+                // Aggregate the loss without retaining or walking the payload queue during retirement.
+                if (queuedCount != 0 || hadActive)
+                    reportTrace?.Invoke($"Transmit session {activeResult.Status}: {queuedCount} queued command(s) abandoned without a write; " +
+                        (hadActive ? $"in-progress command abandoned (write requested: {activeResult.WriteRequested})." : "no in-progress command."),
+                        TraceFlags.None);
             }
 
             PublishOutcome(activeCompletion, activeResult);
@@ -409,7 +425,8 @@ public sealed class SerialChannel : IDisposable
 
     /// <summary>Queues one payload P for transmission using the protocol snapshot active when the transmit worker accepts it.</summary>
     /// <returns>True if this command was admitted to the captured, ready transmit session; false for an empty payload or if that session is unavailable or has stopped.</returns>
-    /// <remarks>Admission is not proof of delivery. A returned write failure abandons the entire command without retry and reports an error;
+    /// <remarks>Unlike a readiness hint, false means the command was not queued and will not be sent later by the channel.
+    /// Admission is not proof of delivery. A returned write failure abandons the entire command without retry and reports an error;
     /// delivery may be partial or otherwise indeterminate. Later queued commands may proceed in a healthy session. Outstanding commands
     /// are abandoned on retirement, not carried over to a replacement session. Any retry policy belongs to the consumer.</remarks>
     public bool Command(ReadOnlySpan<byte> command) => TrySubmitCommand(command, null);
@@ -434,12 +451,17 @@ public sealed class SerialChannel : IDisposable
     private bool TrySubmitCommand(ReadOnlySpan<byte> command, TaskCompletionSource<TransmissionResult>? completion)
     {
         ThrowIfDisposed();
-        if (command.IsEmpty) return false;
         var session = txSession;
-        if (session is null || !session.Active || !IsReady(session.Transport)) return false;
-        var bytes = command.ToArray();
-        ReportTrace($"received Command \"{BinaryDataFormatter.ToEscapedText(bytes)}\"", TraceFlags.Detail);
-        return session.TryEnqueue(bytes, completion);
+        var endpoint = session?.Transport.EndpointName ?? PortSettings.PortName;
+        var description = Trace is null ? null : $"received Command \"{BinaryDataFormatter.ToEscapedText(command)}\"";
+        string reason;
+        if (command.IsEmpty) reason = "empty payload";
+        else if (session is null || !session.Active || !IsReady(session.Transport)) reason = "no ready transmit session";
+        else if (session.TryEnqueue(command.ToArray(), completion,
+            description is null ? null : $"{description}: accepted into transmit queue.")) return true;
+        else reason = "transmit session stopped or quarantined";
+        ReportTrace($"{description ?? "Command"}: rejected (not queued): {reason}.", TraceFlags.None, endpoint);
+        return false;
     }
 
     /// <summary>Applies protocol settings immediately when safe, otherwise stages them for the next receive-message boundary.</summary>
@@ -591,12 +613,7 @@ public sealed class SerialChannel : IDisposable
         if (ReferenceEquals(port, session) && ConnectionRequested && !disposed &&
             ConnectionState == SerialConnectionState.Connected)
             cycle?.Wake();
-        var handlers = Error;
-        if (handlers is not null)
-        {
-            var entry = $"SerialChannel @{session.EndpointName} ERROR: transport session quarantined: {reason}";
-            QueueError(handlers, entry);
-        }
+        ReportError($"transport session quarantined: {reason}", session.EndpointName);
     }
 
     private void AcquireTransport(AcquisitionAttempt attempt)
@@ -885,7 +902,8 @@ public sealed class SerialChannel : IDisposable
     private void CreateCommsSession()
     {
         var current = port!;
-        txSession = new TxSession(current, protocolSettings);
+        txSession = new TxSession(current, protocolSettings,
+            (message, flags) => ReportTrace(message, flags, current.EndpointName));
         lastSignalState = null;
         rxSw.Reset();
         receivePipeline = new SerialMessagePipeline(
@@ -1055,9 +1073,14 @@ public sealed class SerialChannel : IDisposable
                 {
                     var result = session.CompleteCommand(status, failure, Telemetry);
                     if (result is { Status: TransmissionStatus.Written })
-                        ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(wire!)}");
-                    else if (result is { Status: TransmissionStatus.Failed })
-                        ReportError($"transmit exception: command abandoned without retry; delivery is indeterminate. {failure}");
+                        ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(wire!)}", TraceFlags.None, session.Transport.EndpointName);
+                    else if (result is { Status: TransmissionStatus.Failed } failed)
+                        ReportError($"transmit exception: command abandoned without retry; " +
+                            (failed.WriteRequested ? "delivery is indeterminate." : "no write requested.") +
+                            $" {failure}", session.Transport.EndpointName);
+                    else if (result is { } abandoned)
+                        ReportTrace($"Transmit command {abandoned.Status} (write requested: {abandoned.WriteRequested}).",
+                            TraceFlags.None, session.Transport.EndpointName);
                 }
             }
         }
@@ -1255,20 +1278,29 @@ public sealed class SerialChannel : IDisposable
                 try { handler(this, EventArgs.Empty); } catch (Exception e) { ReportTrace($"{name} subscriber exception: {e}", TraceFlags.Detail); }
         });
     }
-    private void ReportTrace(string message, TraceFlags flags = TraceFlags.None)
+    private void ReportTrace(string message, TraceFlags flags = TraceFlags.None) =>
+        ReportTrace(message, flags, PortSettings.PortName);
+
+    private void ReportTrace(string message, TraceFlags flags, string endpointName) =>
+        QueueTrace($"SerialChannel @{endpointName} {message}", flags);
+
+    private void QueueTrace(string entry, TraceFlags flags)
     {
         var handlers = Trace; if (handlers is null) return;
-        var entry = $"SerialChannel @{PortSettings.PortName} {message}";
         QueueNotification(() =>
         {
             foreach (Action<string, TraceFlags> handler in handlers.GetInvocationList()) try { handler(entry, flags); } catch { }
         });
     }
-    private void ReportError(string message)
+
+    private void ReportError(string message) => ReportError(message, PortSettings.PortName);
+
+    private void ReportError(string message, string endpointName)
     {
-        var handlers = Error; if (handlers is null) return;
-        var entry = $"SerialChannel @{PortSettings.PortName} ERROR: {message}";
-        QueueError(handlers, entry);
+        var entry = $"SerialChannel @{endpointName} ERROR: {message}";
+        QueueTrace(entry, TraceFlags.None);
+        var handlers = Error;
+        if (handlers is not null) QueueError(handlers, entry);
     }
 
     private void QueueError(Action<string> handlers, string entry)

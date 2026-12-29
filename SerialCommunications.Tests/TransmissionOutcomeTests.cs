@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using SerialCommunications.Serial;
 
 namespace SerialCommunications.Tests;
@@ -19,6 +20,39 @@ public sealed class TransmissionOutcomeTests
         Assert.Equal(0, transport.WriteCalls);
         Assert.False(channel.HaveWork);
         Assert.True(channel.Free);
+    }
+
+    [Fact]
+    public async Task Trace_alone_reports_rejection_admission_and_failed_transmission()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name == "write") throw new IOException("trace-only write failure");
+        };
+        using var channel = new SerialChannel(new SerialPortSettings("TEST"), factory);
+        var traces = new ConcurrentQueue<(string Message, TraceFlags Flags)>();
+        channel.Trace += (message, flags) => traces.Enqueue((message, flags));
+
+        Assert.False(channel.Command(new byte[] { 0x41 }));
+        Assert.True(channel.Connect());
+        Assert.False(channel.Command(Array.Empty<byte>()));
+        Assert.True(channel.Command(new byte[] { 0x42 }));
+        await Task.Run(channel.WaitForIdle).WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.True(SpinWait.SpinUntil(() => traces.Any(entry =>
+            entry.Message.Contains("trace-only write failure", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
+        Assert.Contains(traces, entry => entry.Flags == TraceFlags.None &&
+            entry.Message.Contains("rejected (not queued): no ready transmit session", StringComparison.Ordinal));
+        Assert.Contains(traces, entry => entry.Flags == TraceFlags.None &&
+            entry.Message.Contains("rejected (not queued): empty payload", StringComparison.Ordinal));
+        Assert.Contains(traces, entry => entry.Flags == TraceFlags.Detail &&
+            entry.Message.Contains("received Command \"B\": accepted into transmit queue.", StringComparison.Ordinal));
+        Assert.Contains(traces, entry => entry.Flags == TraceFlags.None &&
+            entry.Message.Contains("ERROR: transmit exception", StringComparison.Ordinal));
+        Assert.Equal(1, transport.WriteCalls);
+        Assert.Equal(0, channel.Telemetry.MessagesTransmitted);
     }
 
     [Fact]
@@ -78,7 +112,8 @@ public sealed class TransmissionOutcomeTests
         var transport = factory.Enqueue();
         var owned = new TransportSession(factory, new SerialPortSettings("TEST"));
         Assert.Equal(TransportSession.OperationResult.Succeeded, owned.Acquire());
-        using var session = new SerialChannel.TxSession(owned, SerialProtocolSettings.None());
+        var traces = new List<string>();
+        using var session = new SerialChannel.TxSession(owned, SerialProtocolSettings.None(), (message, _) => traces.Add(message));
         var active = new TaskCompletionSource<TransmissionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var queued = new TaskCompletionSource<TransmissionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -97,6 +132,8 @@ public sealed class TransmissionOutcomeTests
             Assert.False(session.TryBeginWrite());
             Assert.Null(session.CompleteCommand(TransmissionStatus.Written));
             Assert.False(session.HaveWork);
+            Assert.Contains("1 queued command(s) abandoned without a write", Assert.Single(traces));
+            Assert.Contains($"in-progress command abandoned (write requested: {writeAuthorized})", Assert.Single(traces));
             Assert.Equal(0, transport.WriteCalls);
             Assert.Equal(new TransmissionResult(TransmissionStatus.Abandoned, writeAuthorized), await active.Task);
         }
