@@ -41,12 +41,26 @@ internal sealed class LayoutAwareMessageDecoder : IMessageDecoder
     public void SilenceElapsed(Action<DecodedMessage> messageReady)
     {
         ArgumentNullException.ThrowIfNull(messageReady);
-        if (buffer.Count == 0) return;
-        if (!HasExplicitEnd) Emit(buffer.Count, messageReady);
-        else if (settings.Layout == FrameLayout.PCE && pendingEnd >= 0)
-            Emit(pendingEnd + end.Length, messageReady);
-        else
-            EmitIncomplete(messageReady);
+        // A failed PCE candidate may have retained bytes after E while looking for
+        // a valid C/E boundary. The same silence also resolves those remaining bytes.
+        while (buffer.Count != 0)
+        {
+            if (!HasExplicitEnd) Emit(buffer.Count, messageReady);
+            else if (settings.Layout == FrameLayout.PCE && pendingEnd >= 0)
+            {
+                Emit(pendingEnd + end.Length, messageReady);
+                // A staged replacement may have taken the lookahead during Emit.
+                if (buffer.Count != 0) ScanForEnd(messageReady);
+            }
+            else EmitIncomplete(messageReady);
+        }
+    }
+
+    public byte[] TakePendingBytes()
+    {
+        var pending = buffer.ToArray();
+        Reset();
+        return pending;
     }
 
     public void Reset()
@@ -122,23 +136,29 @@ internal sealed class LayoutAwareMessageDecoder : IMessageDecoder
         var suffixLength = (LayoutHasEnd ? end.Length : 0) + (settings.HasCheckCode ? settings.CheckCodeSize : 0);
         // A delimiter or a silence boundary identifies a candidate, not necessarily a
         // complete frame. Do not describe a partial check as a complete recognized suffix.
+        DecodedMessage message;
         if (payloadStart < 0 || frame.Length - payloadStart < suffixLength)
-            messageReady(Incomplete(frame, payloadStart));
+            message = Incomplete(frame, payloadStart);
         else
         {
             var (payload, valid) = Decode(frame, payloadStart);
-            messageReady(new DecodedMessage(frame, payload, true, valid, settings));
+            message = new DecodedMessage(frame, payload, true, valid, settings);
         }
+
+        // Commit the boundary before the callback. If a new decoder is staged,
+        // only the unassigned lookahead remains available for transfer.
         buffer.RemoveRange(0, frameLength);
         pendingEnd = -1;
         nextEndSearch = 0;
+        messageReady(message);
     }
 
     private void EmitIncomplete(Action<DecodedMessage> messageReady)
     {
         var frame = buffer.ToArray();
-        messageReady(Incomplete(frame, FindPayloadStart(frame)));
+        var message = Incomplete(frame, FindPayloadStart(frame));
         Reset();
+        messageReady(message);
     }
 
     private int FindPayloadStart(byte[] frame)

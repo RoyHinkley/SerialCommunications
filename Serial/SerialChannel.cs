@@ -464,7 +464,7 @@ public sealed class SerialChannel : IDisposable
 
     /// <summary>Applies protocol settings immediately when safe, otherwise stages them for the next receive-message boundary.</summary>
     /// <remarks>Following bytes in the same transport chunk normally use the replacement after the old decoder completes its buffered message.
-    /// A corrupt PCE frame may require lookahead to identify its boundary; that transition remains a known limitation.
+    /// If resolving a corrupt PCE frame required lookahead, its unassigned bytes are passed to the new decoder.
     /// A request for an active session does not carry over to a replacement if that session retires before admission.</remarks>
     /// <returns>True if the change was admitted; false if the captured session stopped, was quarantined, or its decoder deadline expired.</returns>
     public bool StageProtocolSettings(SerialProtocolSettings settings)

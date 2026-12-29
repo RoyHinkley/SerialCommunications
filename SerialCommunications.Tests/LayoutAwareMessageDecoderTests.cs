@@ -319,6 +319,31 @@ public sealed class LayoutAwareMessageDecoderTests
         Assert.True(message.CheckValid);
     }
 
+    [Fact]
+    public void Pce_silence_resolves_corrupt_candidate_and_remaining_bytes_without_further_input()
+    {
+        var settings = SerialProtocolSettings.Crc16(CrcOptions(), FrameLayout.PCE, end: [0x03]);
+        var corrupt = settings.EncodeFrame([0x41, 0x42]);
+        corrupt[^3] ^= 0x80;
+        byte[] trailing = [0x51, 0x52];
+        var decoder = settings.CreateMessageDecoder();
+        var messages = new List<DecodedMessage>();
+        decoder.Consume([.. corrupt, .. trailing], messages.Add);
+        Assert.Empty(messages);
+
+        decoder.SilenceElapsed(messages.Add);
+
+        Assert.Equal(2, messages.Count);
+        Assert.Equal(corrupt, messages[0].Frame.ToArray());
+        Assert.True(messages[0].FramingValid);
+        Assert.False(messages[0].CheckValid);
+        Assert.Equal(trailing, messages[1].Frame.ToArray());
+        Assert.False(messages[1].FramingValid);
+        Assert.False(decoder.HasPendingData);
+        decoder.SilenceElapsed(messages.Add);
+        Assert.Equal(2, messages.Count);
+    }
+
     private static SerialProtocolSettings Settings(FrameLayout layout, byte[] start, byte[] end)
     {
         var hasCheck = layout is FrameLayout.PC or FrameLayout.PEC or FrameLayout.SPC or FrameLayout.SPEC or FrameLayout.PCE;

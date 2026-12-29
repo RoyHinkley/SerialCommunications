@@ -96,7 +96,15 @@ internal sealed class MessageDispatchQueue : IDisposable
     {
         ThrowIfDisposed();
         if (!EnterDecoder("silence")) return;
-        try { decoder.SilenceElapsed(Enqueue); }
+        try
+        {
+            var previous = decoder;
+            previous.SilenceElapsed(Enqueue);
+            // If silence resolved the old frame and triggered a transition, it also
+            // applies to any following bytes transferred to the replacement.
+            if (!ReferenceEquals(previous, decoder) && !Stopping)
+                decoder.SilenceElapsed(Enqueue);
+        }
         finally { Monitor.Exit(decoderLock); }
     }
 
@@ -171,6 +179,9 @@ internal sealed class MessageDispatchQueue : IDisposable
         catch (Exception e) { ReportError(e); }
 
         if (!active || quarantineSignal?.WaitOne(0) == true) return;
+        // A staged change feeds the old decoder one byte at a time. At a corrupt
+        // PCE boundary, some of those bytes may already belong to the next frame.
+        var lookahead = pendingDecoder is null ? null : decoder.TakePendingBytes();
         ApplyPendingDecoder();
         if (!active || quarantineSignal?.WaitOne(0) == true) return;
 
@@ -179,6 +190,11 @@ internal sealed class MessageDispatchQueue : IDisposable
         // message that raced the final clear, even if the dispatch worker is already gone.
         if (Stopping) { queue.Clear(); return; }
         try { signal.Set(); } catch (ObjectDisposedException) when (!active) { }
+
+        // Queue the old message before decoding any following bytes with the new
+        // settings so delivery and decoded telemetry retain wire order.
+        if (lookahead is { Length: > 0 } && !Stopping)
+            decoder.Consume(lookahead, Enqueue);
     }
 
     private void ApplyPendingDecoder()
