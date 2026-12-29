@@ -5,10 +5,10 @@ namespace SerialCommunications.Serial;
 /// <summary>Adapts decoded messages to the diagnostic evidence retained by <see cref="ReceivedData"/>.</summary>
 internal static class ReceivedDataAdapter
 {
-    public static ReceivedData Create(DecodedMessage message, SerialProtocolSettings settings)
+    public static ReceivedData Create(DecodedMessage message)
     {
         ArgumentNullException.ThrowIfNull(message);
-        ArgumentNullException.ThrowIfNull(settings);
+        var settings = message.Settings;
 
         var frame = message.Frame.ToArray();
         var payload = message.Payload.ToArray();

@@ -150,6 +150,7 @@ public sealed class TermCharacterReceiveTests
         private readonly FakeSerialTransport transport;
         private readonly List<ReceivedData> messages = [];
         private readonly object sync = new();
+        private long bytesFed;
 
         public ReceiveHarness(SerialProtocolSettings settings)
         {
@@ -165,13 +166,12 @@ public sealed class TermCharacterReceiveTests
         public long CheckFailures => device.Telemetry.CheckFailures;
         public SerialProtocolSettings ProtocolSettings => device.ProtocolSettings;
         public bool StageProtocolSettings(SerialProtocolSettings settings) => device.StageProtocolSettings(settings);
-        public void Feed(ReadOnlySpan<byte> bytes) { transport.EnqueueReceived(bytes.ToArray()); transport.RaiseDataReceived(); }
+        public void Feed(ReadOnlySpan<byte> bytes) { bytesFed += bytes.Length; transport.EnqueueReceived(bytes.ToArray()); transport.RaiseDataReceived(); }
 
         public void WaitUntilDrained()
         {
-            var deadline = Environment.TickCount64 + WaitMilliseconds;
-            while (transport.BytesToRead != 0 && Environment.TickCount64 < deadline) Thread.Yield();
-            if (transport.BytesToRead != 0) throw new TimeoutException("Receive transport did not drain.");
+            if (!SpinWait.SpinUntil(() => device.Telemetry.BytesReceived >= bytesFed, TimeSpan.FromMilliseconds(WaitMilliseconds)))
+                throw new TimeoutException("Receive bytes did not reach the decoder.");
         }
 
         public IReadOnlyList<ReceivedData> WaitForMessages(int count)

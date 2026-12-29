@@ -46,11 +46,7 @@ internal sealed class SerialMessagePipeline : IDisposable
         dispatch = new MessageDispatchQueue(decoder, messageReceived, consumerError, messageDecoded);
         acquirer = new SerialReceiveAcquirer(
             transport,
-            bytes =>
-            {
-                bytesAcquired?.Invoke(bytes);
-                dispatch.Consume(bytes.Span);
-            },
+            bytes => dispatch.ConsumeAcquired(bytes, bytesAcquired),
             acquisitionBufferSize);
         receivePump = new ReceivePump(
             () => acquirer.DrainAvailable(),
@@ -75,12 +71,9 @@ internal sealed class SerialMessagePipeline : IDisposable
         ArgumentNullException.ThrowIfNull(decoder);
         ArgumentNullException.ThrowIfNull(messageReceived);
         ArgumentNullException.ThrowIfNull(silenceInterval);
-        dispatch = new MessageDispatchQueue(decoder, messageReceived, consumerError, messageDecoded, session.QuarantineSignal);
-        acquirer = new SerialReceiveAcquirer(session, bytes =>
-        {
-            bytesAcquired?.Invoke(bytes);
-            dispatch.Consume(bytes.Span);
-        }, acquisitionBufferSize);
+        dispatch = new MessageDispatchQueue(decoder, messageReceived, consumerError, messageDecoded, session.QuarantineSignal, session.Quarantine);
+        acquirer = new SerialReceiveAcquirer(session,
+            bytes => dispatch.ConsumeAcquired(bytes, bytesAcquired), acquisitionBufferSize);
         receivePump = new ReceivePump(
             () => acquirer.DrainAvailable(),
             dispatch.SilenceElapsed,
@@ -97,10 +90,10 @@ internal sealed class SerialMessagePipeline : IDisposable
     }
 
     /// <summary>Stages a decoder for adoption immediately after the next completed message.</summary>
-    public void StageDecoder(IMessageDecoder decoder, Action? applied = null)
+    public bool StageDecoder(IMessageDecoder decoder, Action? applied = null, Func<bool>? admit = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
-        dispatch.StageDecoder(decoder, applied);
+        return dispatch.StageDecoder(decoder, applied, admit);
     }
 
     public void Reset()

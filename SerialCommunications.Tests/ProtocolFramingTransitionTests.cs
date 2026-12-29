@@ -102,7 +102,7 @@ public sealed class ProtocolFramingTransitionTests
 
         transport.EnqueueReceived(oldWire[..2]);
         transport.RaiseDataReceived();
-        WaitUntilDrained(transport);
+        Assert.True(SpinWait.SpinUntil(() => device.Telemetry.BytesReceived >= 2, TimeSpan.FromSeconds(2)));
         Assert.True(device.StageProtocolSettings(newSettings));
         Assert.NotNull(device.PendingProtocolSettings);
 
@@ -118,6 +118,62 @@ public sealed class ProtocolFramingTransitionTests
         Assert.Null(device.PendingProtocolSettings);
     }
 
+    [Fact]
+    public void Queued_messages_retain_their_decoder_settings_while_consumer_is_blocked()
+    {
+        var oldSettings = SerialProtocolSettings.None(FrameLayout.PE, end: new byte[] { 0x03 });
+        var newSettings = AeonSettings(FrameLayout.PCE);
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        using var device = new SerialChannel(new SerialChannelConfiguration(new SerialPortSettings("TEST", 115200))
+        {
+            ProtocolSettings = oldSettings
+        }, factory);
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = new List<ReceivedData>();
+        var sync = new object();
+        device.DataReceived += data =>
+        {
+            if (entered.TrySetResult(true))
+            {
+                release.Task.GetAwaiter().GetResult();
+            }
+            lock (sync) { received.Add(data); Monitor.PulseAll(sync); }
+        };
+
+        try
+        {
+            Assert.True(device.Connect());
+            transport.EnqueueReceived(oldSettings.EncodeFrame(new byte[] { 0x11 }));
+            transport.RaiseDataReceived();
+            Assert.True(entered.Task.Wait(TimeSpan.FromSeconds(2)));
+
+            transport.EnqueueReceived(oldSettings.EncodeFrame(new byte[] { 0x22 }));
+            transport.RaiseDataReceived();
+            Assert.True(SpinWait.SpinUntil(() => device.Telemetry.MessagesReceived == 2, TimeSpan.FromSeconds(2)));
+
+            Assert.True(device.StageProtocolSettings(newSettings));
+            Assert.Same(newSettings, device.ProtocolSettings);
+            var newPayload = new byte[] { 0x51, 0x52, 0x53 };
+            var newWire = newSettings.EncodeFrame(newPayload);
+            transport.EnqueueReceived(newWire);
+            transport.RaiseDataReceived();
+            Assert.True(SpinWait.SpinUntil(() => device.Telemetry.MessagesReceived == 3, TimeSpan.FromSeconds(2)));
+            lock (sync) Assert.Empty(received);
+
+            release.TrySetResult(true);
+            var messages = WaitForMessages(received, sync, 3);
+            Assert.Equal(new byte[] { 0x11 }, messages[0].PayloadBytes.ToArray());
+            Assert.Equal(new byte[] { 0x22 }, messages[1].PayloadBytes.ToArray());
+            Assert.Empty(messages[1].CheckBytes.ToArray());
+            Assert.Equal(newPayload, messages[2].PayloadBytes.ToArray());
+            Assert.Equal(newWire, messages[2].WireBytes.ToArray());
+            Assert.True(messages[2].CheckValid);
+        }
+        finally { release.TrySetResult(true); }
+    }
+
     private static SerialProtocolSettings AeonSettings(FrameLayout layout) =>
         SerialProtocolSettings.Crc16(AeonOptions(), layout, end: layout == FrameLayout.PCE ? new byte[] { 0x03 } : []);
 
@@ -130,13 +186,6 @@ public sealed class ProtocolFramingTransitionTests
         MsBitFirst = false,
         MsByteFirst = false
     };
-
-    private static void WaitUntilDrained(FakeSerialTransport transport)
-    {
-        var deadline = Environment.TickCount64 + 2000;
-        while (transport.BytesToRead != 0 && Environment.TickCount64 < deadline) Thread.Yield();
-        if (transport.BytesToRead != 0) throw new TimeoutException("Receive transport did not drain.");
-    }
 
     private static void WaitForWrites(FakeSerialTransport transport, int count)
     {

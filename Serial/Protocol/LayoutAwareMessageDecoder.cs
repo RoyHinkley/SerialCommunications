@@ -119,7 +119,7 @@ internal sealed class LayoutAwareMessageDecoder : IMessageDecoder
     {
         var frame = buffer.GetRange(0, frameLength).ToArray();
         var (payload, valid) = Decode(frame);
-        messageReady(new DecodedMessage(frame, payload, true, valid));
+        messageReady(new DecodedMessage(frame, payload, true, valid, settings));
         buffer.RemoveRange(0, frameLength);
         pendingEnd = -1;
         nextEndSearch = 0;
@@ -135,7 +135,7 @@ internal sealed class LayoutAwareMessageDecoder : IMessageDecoder
             payloadStart = startIndex < 0 ? frame.Length : startIndex + start.Length;
         }
         var payload = frame[payloadStart..];
-        messageReady(new DecodedMessage(frame, payload, false, false));
+        messageReady(new DecodedMessage(frame, payload, false, false, settings));
         Reset();
     }
 

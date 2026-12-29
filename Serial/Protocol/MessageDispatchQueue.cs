@@ -9,6 +9,7 @@ namespace SerialCommunications.Serial.Protocol;
 /// </remarks>
 internal sealed class MessageDispatchQueue : IDisposable
 {
+    private static readonly TimeSpan DecoderLockTimeout = TimeSpan.FromSeconds(2);
     private readonly object decoderLock = new();
     private IMessageDecoder decoder;
     private IMessageDecoder? pendingDecoder;
@@ -20,6 +21,7 @@ internal sealed class MessageDispatchQueue : IDisposable
     private readonly AutoResetEvent signal = new(false);
     private readonly Thread worker;
     private readonly WaitHandle? quarantineSignal;
+    private readonly Action<string>? quarantine;
     private volatile bool active = true;
     private int disposed;
 
@@ -28,13 +30,15 @@ internal sealed class MessageDispatchQueue : IDisposable
         Action<DecodedMessage> consumer,
         Action<Exception>? consumerError = null,
         Action<DecodedMessage>? decoded = null,
-        WaitHandle? quarantineSignal = null)
+        WaitHandle? quarantineSignal = null,
+        Action<string>? quarantine = null)
     {
         this.decoder = decoder ?? throw new ArgumentNullException(nameof(decoder));
         this.consumer = consumer ?? throw new ArgumentNullException(nameof(consumer));
         this.consumerError = consumerError;
         this.decoded = decoded;
         this.quarantineSignal = quarantineSignal;
+        this.quarantine = quarantine;
         worker = new Thread(Dispatch) { Name = "serial message dispatch", IsBackground = true };
         worker.Start();
     }
@@ -42,61 +46,111 @@ internal sealed class MessageDispatchQueue : IDisposable
     public void Consume(ReadOnlySpan<byte> bytes)
     {
         ThrowIfDisposed();
-        lock (decoderLock)
+        if (!EnterDecoder("consume")) return;
+        try { ConsumeLocked(bytes); }
+        finally { Monitor.Exit(decoderLock); }
+    }
+
+    // Account for acquisition and consume the same block in decoder order. A settings request
+    // observing that acquisition cannot overtake the block at the decoder boundary.
+    public void ConsumeAcquired(ReadOnlyMemory<byte> bytes, Action<ReadOnlyMemory<byte>>? acquired)
+    {
+        ThrowIfDisposed();
+        if (!EnterDecoder("consume")) return;
+        try
         {
-            if (pendingDecoder is null)
-            {
-                decoder.Consume(bytes, Enqueue);
-                return;
-            }
-
-            var offset = 0;
-            while (offset < bytes.Length && pendingDecoder is not null)
-                decoder.Consume(bytes.Slice(offset++, 1), Enqueue);
-
-            if (offset < bytes.Length)
-                decoder.Consume(bytes[offset..], Enqueue);
+            acquired?.Invoke(bytes);
+            if (!Stopping) ConsumeLocked(bytes.Span);
         }
+        finally { Monitor.Exit(decoderLock); }
+    }
+
+    private void ConsumeLocked(ReadOnlySpan<byte> bytes)
+    {
+        if (pendingDecoder is null)
+        {
+            decoder.Consume(bytes, Enqueue);
+            return;
+        }
+
+        var offset = 0;
+        while (offset < bytes.Length && pendingDecoder is not null && !Stopping)
+            decoder.Consume(bytes.Slice(offset++, 1), Enqueue);
+
+        if (offset < bytes.Length && !Stopping)
+            decoder.Consume(bytes[offset..], Enqueue);
     }
 
     public void SilenceElapsed()
     {
         ThrowIfDisposed();
-        lock (decoderLock) decoder.SilenceElapsed(Enqueue);
+        if (!EnterDecoder("silence")) return;
+        try { decoder.SilenceElapsed(Enqueue); }
+        finally { Monitor.Exit(decoderLock); }
     }
 
     /// <summary>
     /// Replaces the decoder immediately when no incomplete message is buffered; otherwise stages it for the next
-    /// decoded message boundary.
+    /// decoded message boundary. The optional internal admission check runs in decoder order, before the change
+    /// is installed. False means that the request was not admitted (e.g. the session retired).
     /// </summary>
-    public void StageDecoder(IMessageDecoder replacement, Action? applied = null)
+    public bool StageDecoder(IMessageDecoder replacement, Action? applied = null, Func<bool>? admit = null)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(replacement);
-        lock (decoderLock)
+        if (!EnterDecoder("stage settings")) return false;
+        try
         {
+            if (admit is not null && !admit()) return false;
             if (!decoder.HasPendingData)
             {
                 decoder = replacement;
+                pendingDecoder = null;
+                pendingDecoderApplied = null;
                 try { applied?.Invoke(); }
                 catch (Exception e) { ReportError(e); }
-                return;
             }
-
-            pendingDecoder = replacement;
-            pendingDecoderApplied = applied;
+            else
+            {
+                pendingDecoder = replacement;
+                pendingDecoderApplied = applied;
+            }
+            return true;
         }
+        finally { Monitor.Exit(decoderLock); }
     }
 
     public void Reset()
     {
         ThrowIfDisposed();
-        lock (decoderLock)
+        if (!EnterDecoder("reset")) return;
+        try
         {
             decoder.Reset();
             ApplyPendingDecoder();
+            queue.Clear();
         }
-        while (queue.TryDequeue(out _)) { }
+        finally { Monitor.Exit(decoderLock); }
+    }
+
+    private bool Stopping => !active || quarantineSignal?.WaitOne(0) == true;
+
+    // Only trusted decoder/notification bookkeeping runs under decoderLock. A caller must not
+    // wait for it while holding a channel lifecycle lock. No consumer callback executes here.
+    private bool EnterDecoder(string operation)
+    {
+        if (Stopping) return false;
+        if (Monitor.TryEnter(decoderLock, DecoderLockTimeout))
+        {
+            if (!Stopping) return true;
+            Monitor.Exit(decoderLock);
+            return false;
+        }
+
+        if (Stopping) return false;
+        var reason = $"receive decoder lock timed out during {operation} after {DecoderLockTimeout.TotalSeconds:0} s.";
+        quarantine?.Invoke(reason);
+        throw new TimeoutException(reason);
     }
 
     private void Enqueue(DecodedMessage message)
@@ -146,7 +200,7 @@ internal sealed class MessageDispatchQueue : IDisposable
         finally
         {
             active = false;
-            while (queue.TryDequeue(out _)) { }
+            queue.Clear();
             signal.Dispose();
         }
     }

@@ -144,7 +144,6 @@ public sealed class SerialChannel : IDisposable
     private int maximumOutstandingAbandonedSessions = 1;
     private volatile bool capacityExhausted;
     private readonly object lifecycleLock = new();
-    private readonly object protocolLock = new();
     private readonly Channel<Action> notifications = Channel.CreateUnbounded<Action>(new UnboundedChannelOptions
     {
         SingleReader = true,
@@ -161,8 +160,8 @@ public sealed class SerialChannel : IDisposable
     private RetiringSession? retirement;
     private readonly Stopwatch rxSw = new(), recoverySw = new();
     private SerialSignalState? lastSignalState;
-    private SerialProtocolSettings protocolSettings = SerialProtocolSettings.None();
-    private SerialProtocolSettings? pendingProtocolSettings;
+    private volatile SerialProtocolSettings protocolSettings = SerialProtocolSettings.None();
+    private volatile SerialProtocolSettings? pendingProtocolSettings;
     private string? recoveryFailureSignature;
     private int repeatedRecoveryFailures;
 
@@ -359,24 +358,48 @@ public sealed class SerialChannel : IDisposable
     }
 
     /// <summary>Applies protocol settings immediately when safe, otherwise stages them for the next receive-message boundary.</summary>
-    /// <remarks>Following bytes in the same transport chunk are decoded with the replacement after the old decoder completes its buffered message.</remarks>
+    /// <remarks>Following bytes in the same transport chunk normally use the replacement after the old decoder completes its buffered message.
+    /// A corrupt PCE frame may require lookahead to identify its boundary; that transition remains a known limitation.
+    /// A request for an active session does not carry over to a replacement if that session retires before admission.</remarks>
+    /// <returns>True if the change was admitted; false if the captured session stopped, was quarantined, or its decoder deadline expired.</returns>
     public bool StageProtocolSettings(SerialProtocolSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        SerialMessagePipeline? pipeline;
+        TransportSession? current;
         lock (lifecycleLock)
         {
             ThrowIfDisposed();
-            SerialMessagePipeline? pipeline;
-            lock (protocolLock)
+            pipeline = receivePipeline;
+            current = port;
+            if (pipeline is null || current is null)
             {
-                pendingProtocolSettings = settings;
-                pipeline = receivePipeline;
-                if (pipeline is null) { ApplyProtocolSettings(settings); pendingProtocolSettings = null; return true; }
+                ApplyProtocolSettings(settings);
+                pendingProtocolSettings = null;
+                return true;
             }
-            var current = port;
-            pipeline.StageDecoder(settings.CreateMessageDecoder(), () => ApplyStagedProtocolSettings(current, settings));
+            if (current.IsQuarantined) return false;
         }
-        return true;
+
+        // Never acquire the decoder lock while holding lifecycleLock. Both admission and adoption
+        // are ordered by the actual decoder, and revalidate the captured session under lifecycleLock.
+        var replacement = settings.CreateMessageDecoder();
+        try
+        {
+            return pipeline.StageDecoder(replacement,
+                () => ApplyStagedProtocolSettings(current, settings),
+                () =>
+                {
+                    lock (lifecycleLock)
+                    {
+                        if (!IsCurrentReceive(current) || !ReferenceEquals(receivePipeline, pipeline)) return false;
+                        pendingProtocolSettings = settings;
+                        return true;
+                    }
+                });
+        }
+        catch (ObjectDisposedException) when (!IsCurrentReceive(current)) { return false; }
+        catch (TimeoutException) when (current.IsQuarantined) { return false; }
     }
 
     /// <summary>Requests a connection and waits for the current acquisition attempt to complete.</summary>
@@ -775,16 +798,14 @@ public sealed class SerialChannel : IDisposable
         txSession = new TxSession(current, protocolSettings);
         lastSignalState = null;
         rxSw.Reset();
-        var receivedSettings = new ConcurrentQueue<SerialProtocolSettings>();
-        bool IsCurrent() => ReferenceEquals(port, current) && !current.IsQuarantined;
         receivePipeline = new SerialMessagePipeline(
             current, protocolSettings.CreateMessageDecoder(),
-            message => { if (IsCurrent()) HandleDecodedMessage(message, receivedSettings); },
+            message => HandleDecodedMessage(current, message),
             () => TimeSpan.FromMilliseconds(Math.Max(1, MaximumMillisecondsSilenceInMessage)),
-            e => { if (IsCurrent()) ReportError($"receive exception: {e}"); },
-            e => { if (IsCurrent()) ReportError($"receive consumer exception: {e}"); },
-            bytes => { if (IsCurrent()) OnBytesAcquired(bytes); },
-            _ => { if (IsCurrent()) receivedSettings.Enqueue(protocolSettings); });
+            e => ReportReceiveError(current, $"receive exception: {e}"),
+            e => ReportReceiveError(current, $"receive consumer exception: {e}"),
+            bytes => OnBytesAcquired(current, bytes),
+            message => OnMessageDecoded(current, message));
     }
 
     private Thread StartThread(ThreadStart action, string role)
@@ -807,7 +828,7 @@ public sealed class SerialChannel : IDisposable
         receivePipeline = null;
         retiring.Transport.StopAdmission();
         lastSignalState = null;
-        lock (protocolLock) pendingProtocolSettings = null;
+        pendingProtocolSettings = null;
         TrackRetired(retiring.Transport);
         Dispatch(Disconnecting, nameof(Disconnecting));
         return retiring;
@@ -995,46 +1016,83 @@ public sealed class SerialChannel : IDisposable
         finally { session.CompleteCommand(); }
     }
 
-    private void OnBytesAcquired(ReadOnlyMemory<byte> bytes)
+    private bool IsCurrentReceive(TransportSession current) =>
+        !disposed && ReferenceEquals(port, current) && !current.IsQuarantined;
+
+    private void OnBytesAcquired(TransportSession current, ReadOnlyMemory<byte> bytes)
     {
-        if (bytes.IsEmpty) return;
-        Telemetry.RecordBytesReceived(bytes.Length);
-        rxSw.Restart();
-        ReportTrace($"Acquired: {BinaryDataFormatter.ToHexBytes(bytes.Span)}", TraceFlags.Detail);
+        if (bytes.IsEmpty || !IsCurrentReceive(current)) return;
+        var trace = $"Acquired: {BinaryDataFormatter.ToHexBytes(bytes.Span)}";
+        lock (lifecycleLock)
+        {
+            if (!IsCurrentReceive(current)) return;
+            Telemetry.RecordBytesReceived(bytes.Length);
+            rxSw.Restart();
+            ReportTrace(trace, TraceFlags.Detail);
+        }
     }
 
-    private void HandleDecodedMessage(DecodedMessage message, ConcurrentQueue<SerialProtocolSettings> receivedSettings)
+    private void OnMessageDecoded(TransportSession current, DecodedMessage message)
     {
-        if (!receivedSettings.TryDequeue(out var settings)) settings = protocolSettings;
-        var data = ReceivedDataAdapter.Create(message, settings);
-        Telemetry.RecordMessageReceived();
+        // Account at decode time, independent of the progress of the arbitrary receive consumer.
+        lock (lifecycleLock)
+        {
+            if (!IsCurrentReceive(current)) return;
+            Telemetry.RecordMessageReceived();
+            if (message.Settings.HasCheckCode && !message.CheckValid) Telemetry.RecordCheckFailure();
+        }
+    }
+
+    private void ReportReceiveError(TransportSession current, string message)
+    {
+        lock (lifecycleLock)
+            if (IsCurrentReceive(current)) ReportError(message);
+    }
+
+    private void HandleDecodedMessage(TransportSession current, DecodedMessage message)
+    {
+        if (!IsCurrentReceive(current)) return;
+        var settings = message.Settings;
+        var data = ReceivedDataAdapter.Create(message);
+        string? checkError = null;
+        var suppress = settings.HasCheckCode && !message.CheckValid && settings.SuppressInvalidMessages;
         if (settings.HasCheckCode && !message.CheckValid)
         {
-            Telemetry.RecordCheckFailure();
-
             var checkCode = data.ReceivedCheckCode?.ToString($"X{data.CheckBytes.Length * 2}") ?? "n/a";
-            ReportError(
+            checkError =
                 $"Receive check failed: " +
                 $"wire bytes {BinaryDataFormatter.ToHexBytes(data.WireBytes.Span)}, " +
                 $"check bytes {BinaryDataFormatter.ToHexBytes(data.CheckBytes.Span)}, " +
                 $"received {checkCode}, " +
                 $"residue {data.CalculatedResidue:X4}, " +
-                $"expected {data.ExpectedResidue:X4}");
-            
-            if (settings.SuppressInvalidMessages) return;
+                $"expected {data.ExpectedResidue:X4}";
         }
-        ReportTrace($"Receive message: {BinaryDataFormatter.ToEscapedText(data.PayloadBytes.Span)}");
-        DispatchData(data);
+
+        var trace = suppress ? null : $"Receive message: {BinaryDataFormatter.ToEscapedText(data.PayloadBytes.Span)}";
+        Action<ReceivedData>? handlers;
+        lock (lifecycleLock)
+        {
+            // Adaptation and formatting may have run concurrently with retirement. Admit diagnostics
+            // and delivery only for the current session, without ever invoking handlers under the lock.
+            if (!IsCurrentReceive(current)) return;
+            if (checkError is not null) ReportError(checkError);
+            if (suppress) return;
+            if (trace is not null) ReportTrace(trace);
+            handlers = DataReceived;
+        }
+        // A delivery admitted before retirement may finish afterward. Pending deliveries are abandoned.
+        DispatchData(data, handlers);
     }
 
-    private void ApplyStagedProtocolSettings(TransportSession? current, SerialProtocolSettings settings)
+    private void ApplyStagedProtocolSettings(TransportSession current, SerialProtocolSettings settings)
     {
-        lock (protocolLock)
+        lock (lifecycleLock)
         {
-            if (!ReferenceEquals(port, current) || current?.IsQuarantined == true || pendingProtocolSettings != settings) return;
-            ApplyProtocolSettings(settings); pendingProtocolSettings = null;
+            if (!IsCurrentReceive(current) || !ReferenceEquals(pendingProtocolSettings, settings)) return;
+            ApplyProtocolSettings(settings);
+            pendingProtocolSettings = null;
+            ReportTrace("applied staged protocol settings at message boundary.", TraceFlags.Detail);
         }
-        ReportTrace("applied staged protocol settings at message boundary.", TraceFlags.Detail);
     }
     private void ApplyProtocolSettings(SerialProtocolSettings settings)
     {
@@ -1048,7 +1106,7 @@ public sealed class SerialChannel : IDisposable
         var decoder = settings.CreateMessageDecoder();
         DecodedMessage? decoded = null;
         decoder.Consume(wireBytes, m => decoded = m); decoder.SilenceElapsed(m => decoded = m);
-        return ReceivedDataAdapter.Create(decoded ?? throw new InvalidOperationException("Silence decoder produced no message."), settings);
+        return ReceivedDataAdapter.Create(decoded ?? throw new InvalidOperationException("Silence decoder produced no message."));
     }
 
     private void RxDetected(object sender, SerialDataReceivedEventArgs e)
@@ -1094,9 +1152,9 @@ public sealed class SerialChannel : IDisposable
                 try { handler(state); } catch (Exception e) { ReportTrace($"SignalsChanged subscriber exception: {e}", TraceFlags.Detail); }
         });
     }
-    private void DispatchData(ReceivedData data)
+    private void DispatchData(ReceivedData data, Action<ReceivedData>? handlers)
     {
-        var handlers = DataReceived; if (handlers is null) return;
+        if (handlers is null) return;
         foreach (Action<ReceivedData> handler in handlers.GetInvocationList())
             try { handler(data); } catch (Exception e) { ReportTrace($"DataReceived subscriber exception: {e}", TraceFlags.Detail); }
     }

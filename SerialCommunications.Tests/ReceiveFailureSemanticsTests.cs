@@ -60,7 +60,7 @@ public sealed class ReceiveFailureSemanticsTests
 
         decoder.Consume(wire, message => decoded = message);
         decoder.SilenceElapsed(message => decoded = message);
-        var data = ReceivedDataAdapter.Create(Assert.IsType<DecodedMessage>(decoded), settings);
+        var data = ReceivedDataAdapter.Create(Assert.IsType<DecodedMessage>(decoded));
 
         Assert.True(data.FramingValid);
         Assert.False(data.CheckValid);
