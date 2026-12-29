@@ -30,6 +30,10 @@ internal sealed class TransportSession
 
     // This gate protects admission and ownership only. Never invoke transport or consumer code under it.
     private readonly object gate = new();
+    // These shared signals must outlive retirement: a late native completion, registered lane
+    // caller, or captured communications waiter may still use them. Leave their SafeWaitHandles
+    // to managed lifetime/finalization rather than closing them while any such reference survives.
+    // Lane-private signals, in contrast, have an explicit last-participant disposal rule.
     private readonly ManualResetEvent drained = new(true);
     private readonly ManualResetEvent quarantineSignal = new(false);
     private readonly ManualResetEvent mediationStopped = new(false);
@@ -69,7 +73,7 @@ internal sealed class TransportSession
     public string EndpointName => settings.PortName;
     public Phase CurrentPhase => (Phase)Volatile.Read(ref phase);
     public bool IsQuarantined => Volatile.Read(ref quarantined) != 0;
-    /// <summary>Remains signaled after quarantine. Waiters must not dispose the session's handle.</summary>
+    /// <summary>Remains valid after retirement and signaled after quarantine. Waiters must not dispose the session's shared handle.</summary>
     public WaitHandle QuarantineSignal => quarantineSignal;
     /// <summary>The most recent underlying operation exception, if any.</summary>
     public Exception? LastFailure { get; private set; }
@@ -83,7 +87,13 @@ internal sealed class TransportSession
 
     public void FinishRetirement()
     {
-        lock (gate) retirementFinished = true;
+        lock (gate)
+        {
+            StopAdmissionLocked();
+            DataReceived = null;
+            PinChanged = null;
+            retirementFinished = true;
+        }
     }
 
     // The caller holds gate. A reservation captures ownership until the actual call returns,
@@ -389,7 +399,7 @@ internal sealed class TransportSession
             handlers = Quarantined;
             Quarantined = null;
             quarantineSignal.Set();
-            mediationStopped.Set();
+            StopAdmissionLocked();
         }
         if (handlers is null) return;
         foreach (Action<TransportSession, string> handler in handlers.GetInvocationList())
@@ -405,11 +415,16 @@ internal sealed class TransportSession
     /// <remarks>Orderly shutdown remains permitted. The shutdown coordinator separately owns the release budget.</remarks>
     public void StopAdmission()
     {
-        lock (gate)
-        {
-            Volatile.Write(ref admissionStopped, 1);
-            mediationStopped.Set();
-        }
+        lock (gate) StopAdmissionLocked();
+    }
+
+    private void StopAdmissionLocked()
+    {
+        Volatile.Write(ref admissionStopped, 1);
+        // The existing callers/workers retain their own lanes until they exit. No new caller
+        // can capture them once admission stops, so the retired session need not retain them.
+        receiveLane = transmitLane = controlLane = null;
+        mediationStopped.Set();
     }
 
     public void AbandonAcquisition() => StopAdmission();
@@ -533,7 +548,7 @@ internal sealed class TransportSession
             if (IsQuarantined) return OperationResult.Quarantined;
             if (CurrentPhase is Phase.Shutdown or Phase.Closed) return OperationResult.Rejected;
             Volatile.Write(ref phase, (int)Phase.Shutdown);
-            mediationStopped.Set();
+            StopAdmissionLocked();
         }
 
         TimeSpan Remaining()

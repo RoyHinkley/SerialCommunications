@@ -598,6 +598,7 @@ public sealed class SerialChannel : IDisposable
             {
                 unstarted.Transport.StopAdmission();
                 unstarted.Transport.FinishRetirement();
+                unstarted.Transport.Quarantined -= OnSessionQuarantined;
                 unstarted.Complete(false);
             }
             acquisitionAttempt = null;
@@ -749,7 +750,11 @@ public sealed class SerialChannel : IDisposable
                 if (!published)
                 {
                     try { ReleaseSessionResources(transport, candidateTransmit, candidateReceive); }
-                    finally { transport.FinishRetirement(); }
+                    finally
+                    {
+                        transport.FinishRetirement();
+                        transport.Quarantined -= OnSessionQuarantined;
+                    }
                 }
             }
             finally { attempt.Complete(published); }
@@ -1049,7 +1054,7 @@ public sealed class SerialChannel : IDisposable
     private bool WaitForRetirement(RetiringSession retiring)
     {
         var completion = retiring.Completion.Task;
-        if (completion.Wait(RetirementWaitTimeout)) return completion.Result;
+        if (completion.Wait(RetirementWaitTimeout) || completion.IsCompleted) return completion.Result;
         // The coordinator should already have returned from the guarded shutdown and worker joins.
         // Isolate it rather than letting a second teardown caller wait indefinitely.
         var reason = $"session retirement did not complete within {RetirementWaitTimeout.TotalSeconds:0} s.";
@@ -1067,6 +1072,9 @@ public sealed class SerialChannel : IDisposable
             retirement = null;
             FinishConnectionState();
             retiring.Completion.TrySetResult(success);
+            // A retired transport may remain rooted in native code after a failed release.
+            // Do not let its observer reference keep this channel alive.
+            retiring.Transport.Quarantined -= OnSessionQuarantined;
         }
     }
 
@@ -1092,7 +1100,7 @@ public sealed class SerialChannel : IDisposable
     }
 
     private static bool JoinWorker(Thread? thread, TimeSpan timeout) =>
-        thread is null || thread == Thread.CurrentThread || !thread.IsAlive || thread.Join(timeout);
+        thread is null || !thread.IsAlive || (thread != Thread.CurrentThread && thread.Join(timeout));
 
     private static bool CanTransmit(TxSession session) =>
         session.Active && !session.Transport.IsQuarantined;

@@ -33,6 +33,34 @@ public sealed class TransportSessionTests
             session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Retirement_keeps_shared_quarantine_signal_valid_for_late_waiters(bool quarantine)
+    {
+        var transport = new FakeSerialTransport();
+        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.GetBytesToRead(out _));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.GetOpen(out _));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.WriteBytes([0x41], 0, 1));
+        var captured = session.QuarantineSignal;
+
+        if (quarantine) session.Quarantine("test retirement");
+        var status = session.Shutdown(TimeSpan.FromSeconds(2), _ => { });
+        Assert.Equal(quarantine ? TransportSession.OperationResult.Quarantined :
+            TransportSession.OperationResult.Succeeded, status);
+        session.FinishRetirement();
+
+        Assert.True(session.RetirementComplete);
+        Assert.Equal(quarantine, captured.WaitOne(0));
+        session.StopAdmission(); // An overlapping or delayed stop request is safe.
+        Assert.Equal(quarantine ? TransportSession.OperationResult.Quarantined :
+            TransportSession.OperationResult.Rejected, session.GetOpen(out _));
+        Assert.Equal(quarantine, captured.WaitOne(0));
+        Assert.Equal(quarantine ? 0 : 1, transport.DisposeCalls);
+    }
+
     [Fact]
     public void Quarantine_is_irreversible_and_suppresses_transport_mediation()
     {

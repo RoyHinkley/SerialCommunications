@@ -16,37 +16,59 @@ internal static class ExternalCallGuard
         if (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(timeout));
 
-        var completion = new TaskCompletionSource<Exception?>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
+        if (quarantineSignal?.WaitOne(0) == true) return new Result(Outcome.Quarantined);
+
+        // The waiting caller owns the event, not the potentially abandoned worker. Serialize
+        // publication with withdrawal so a late completion never touches a disposed handle.
+        using var completed = new ManualResetEvent(false);
+        var completionGate = new object();
+        var waiting = true;
+        Exception? error = null;
         var worker = new Thread(() =>
         {
             Exception? failure = null;
             try { operation(); }
             catch (Exception ex) { failure = ex; }
-            finally { completion.TrySetResult(failure); }
+            finally
+            {
+                lock (completionGate)
+                {
+                    if (waiting)
+                    {
+                        error = failure;
+                        completed.Set();
+                    }
+                }
+            }
         })
         {
             IsBackground = true,
             Name = threadName ?? "serial_external_call"
         };
 
-        if (quarantineSignal?.WaitOne(0) == true) return new Result(Outcome.Quarantined);
-        worker.Start();
-        if (quarantineSignal is null)
+        try
         {
-            if (!completion.Task.Wait(timeout)) return new Result(Outcome.TimedOut);
-        }
-        else
-        {
-            var completed = ((IAsyncResult)completion.Task).AsyncWaitHandle;
-            var signaled = WaitHandle.WaitAny([quarantineSignal, completed], timeout);
-            if (signaled == 0) return new Result(Outcome.Quarantined);
-            if (signaled == WaitHandle.WaitTimeout) return new Result(Outcome.TimedOut);
-        }
+            if (quarantineSignal?.WaitOne(0) == true) return new Result(Outcome.Quarantined);
+            worker.Start();
+            if (quarantineSignal is null)
+            {
+                if (!completed.WaitOne(timeout)) return new Result(Outcome.TimedOut);
+            }
+            else
+            {
+                var signaled = WaitHandle.WaitAny([quarantineSignal, completed], timeout);
+                if (signaled == 0) return new Result(Outcome.Quarantined);
+                if (signaled == WaitHandle.WaitTimeout) return new Result(Outcome.TimedOut);
+            }
 
-        var error = completion.Task.Result;
-        return error is null
-            ? new Result(Outcome.Completed)
-            : new Result(Outcome.Faulted, error);
+            lock (completionGate)
+                return error is null
+                    ? new Result(Outcome.Completed)
+                    : new Result(Outcome.Faulted, error);
+        }
+        finally
+        {
+            lock (completionGate) waiting = false;
+        }
     }
 }
