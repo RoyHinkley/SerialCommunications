@@ -98,7 +98,7 @@ public sealed class TransportSessionTests
         var transport = new FakeSerialTransport();
         using var gate = new ManualResetEventSlim(false);
         transport.WriteGate = gate;
-        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"));
+        var session = CreateMediationSession(transport, TimeSpan.FromSeconds(5));
         Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
         var write = Task.Run(() => session.WriteBytes([0x41], 0, 1));
         try
@@ -126,7 +126,7 @@ public sealed class TransportSessionTests
         var transport = new FakeSerialTransport();
         using var gate = new ManualResetEventSlim(false);
         transport.ReadGate = gate;
-        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"));
+        var session = CreateMediationSession(transport, TimeSpan.FromSeconds(5));
         Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
         var read = Task.Run(() => session.ReadBytes(new byte[1], 0, 1, out _));
         try
@@ -262,6 +262,244 @@ public sealed class TransportSessionTests
         Assert.True(session.RetirementComplete);
         Assert.Equal(1, transport.CloseCalls);
         Assert.Equal(1, transport.DisposeCalls);
+    }
+
+
+    private static TransportSession CreateMediationSession(FakeSerialTransport transport, TimeSpan deadline) =>
+        new(new SingleTransportFactory(transport), new SerialPortSettings("TEST"),
+            mediationTimeouts: new TransportSession.MediationTimeouts(deadline, deadline, deadline, deadline + deadline));
+
+    [Theory]
+    [InlineData("availability")]
+    [InlineData("open state")]
+    [InlineData("bytes available")]
+    [InlineData("RTS state")]
+    [InlineData("set RTS")]
+    [InlineData("DTR state")]
+    [InlineData("set DTR")]
+    [InlineData("CTS state")]
+    [InlineData("DSR state")]
+    [InlineData("DCD state")]
+    [InlineData("read")]
+    [InlineData("write")]
+    public async Task Every_mediation_operation_has_a_quarantine_deadline(string blockedOperation)
+    {
+        using var gate = new ManualResetEventSlim(false);
+        using var entered = new ManualResetEventSlim(false);
+        var transport = new FakeSerialTransport();
+        var session = CreateMediationSession(transport, TimeSpan.FromSeconds(1));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name != blockedOperation) return;
+            entered.Set();
+            gate.Wait();
+        };
+
+        var operation = Task.Run(() => blockedOperation switch
+        {
+            "availability" => session.GetAvailability(out _),
+            "open state" => session.GetOpen(out _),
+            "bytes available" => session.GetBytesToRead(out _),
+            "RTS state" => session.GetRts(out _),
+            "set RTS" => session.SetRts(true),
+            "DTR state" => session.GetDtr(out _),
+            "set DTR" => session.SetDtr(true),
+            "CTS state" => session.GetCts(out _),
+            "DSR state" => session.GetDsr(out _),
+            "DCD state" => session.GetDcd(out _),
+            "read" => session.ReadBytes(new byte[1], 0, 1, out _),
+            "write" => session.WriteBytes([0x41], 0, 1),
+            _ => throw new ArgumentOutOfRangeException(nameof(blockedOperation))
+        });
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
+            Assert.Equal(TransportSession.OperationResult.TimedOut, await operation.WaitAsync(TimeSpan.FromSeconds(4)));
+            Assert.True(session.IsQuarantined);
+            Assert.Equal(TransportSession.OperationResult.Quarantined, session.GetOpen(out _));
+            Assert.Equal(TransportSession.OperationResult.Quarantined, session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
+            session.FinishRetirement();
+            Assert.False(session.RetirementComplete);
+            Assert.Equal(0, transport.CloseCalls);
+            Assert.Equal(0, transport.DisposeCalls);
+        }
+        finally { gate.Set(); }
+        Assert.True(SpinWait.SpinUntil(() => session.RetirementComplete, TimeSpan.FromSeconds(3)));
+        Assert.Equal(0, transport.DisposeCalls);
+    }
+
+    [Fact]
+    public async Task Quarantine_releases_all_lane_callers_and_waiting_admissions_but_not_native_reservations()
+    {
+        using var receiveGate = new ManualResetEventSlim(false);
+        using var transmitGate = new ManualResetEventSlim(false);
+        using var controlGate = new ManualResetEventSlim(false);
+        using var controlEntered = new ManualResetEventSlim(false);
+        var transport = new FakeSerialTransport { ReadGate = receiveGate, WriteGate = transmitGate };
+        var session = CreateMediationSession(transport, TimeSpan.FromSeconds(5));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name != "availability") return;
+            controlEntered.Set();
+            controlGate.Wait();
+        };
+        var read = Task.Run(() => session.ReadBytes(new byte[1], 0, 1, out _));
+        var write = Task.Run(() => session.WriteBytes([0x41], 0, 1));
+        var control = Task.Run(() => session.GetAvailability(out _));
+        try
+        {
+            Assert.True(transport.ReadEntered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.True(controlEntered.Wait(TimeSpan.FromSeconds(2)));
+            var waiting = Task.Run(() => session.WriteBytes([0x42], 0, 1));
+
+            session.Quarantine("test simultaneous calls");
+            var results = await Task.WhenAll(read, write, control, waiting).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.All(results, r => Assert.Equal(TransportSession.OperationResult.Quarantined, r));
+            Assert.Equal(1, transport.WriteCalls);
+            session.FinishRetirement();
+            Assert.False(session.RetirementComplete);
+
+            receiveGate.Set();
+            transmitGate.Set();
+            Assert.False(session.RetirementComplete); // control is still outstanding
+            controlGate.Set();
+            Assert.True(SpinWait.SpinUntil(() => session.RetirementComplete, TimeSpan.FromSeconds(3)));
+            Assert.Equal(0, transport.CloseCalls);
+            Assert.Equal(0, transport.DisposeCalls);
+        }
+        finally { receiveGate.Set(); transmitGate.Set(); controlGate.Set(); }
+    }
+
+    [Fact]
+    public async Task Receive_transmit_and_control_use_independent_reusable_execution_threads()
+    {
+        using var receiveGate = new ManualResetEventSlim(false);
+        using var transmitGate = new ManualResetEventSlim(false);
+        var transport = new FakeSerialTransport { ReadGate = receiveGate, WriteGate = transmitGate };
+        var session = CreateMediationSession(transport, TimeSpan.FromSeconds(5));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        var threads = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+        transport.BeforeMediationOperation = name => threads[name] = Environment.CurrentManagedThreadId;
+        var read = Task.Run(() => session.ReadBytes(new byte[1], 0, 1, out _));
+        var write = Task.Run(() => session.WriteBytes([0x41], 0, 1));
+        try
+        {
+            Assert.True(transport.ReadEntered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.Equal(TransportSession.OperationResult.Succeeded, session.GetAvailability(out _));
+            Assert.Equal(TransportSession.OperationResult.Succeeded, session.GetOpen(out _));
+            Assert.Equal(threads["availability"], threads["open state"]);
+            Assert.True(SpinWait.SpinUntil(() => threads.ContainsKey("read") && threads.ContainsKey("write"), TimeSpan.FromSeconds(2)));
+            Assert.Equal(3, new[] { threads["read"], threads["write"], threads["availability"] }.Distinct().Count());
+
+            var readThread = threads["read"];
+            var writeThread = threads["write"];
+            receiveGate.Set(); transmitGate.Set();
+            Assert.Equal(TransportSession.OperationResult.Succeeded, await read.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(TransportSession.OperationResult.Succeeded, await write.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(TransportSession.OperationResult.Succeeded, session.GetBytesToRead(out _));
+            Assert.Equal(TransportSession.OperationResult.Succeeded, session.WriteBytes([0x42], 0, 1));
+            Assert.Equal(readThread, threads["bytes available"]);
+            Assert.Equal(writeThread, threads["write"]);
+            Assert.Equal(TransportSession.OperationResult.Succeeded, session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
+        }
+        finally { receiveGate.Set(); transmitGate.Set(); }
+    }
+
+    [Fact]
+    public async Task Late_read_cannot_modify_the_callers_array()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var transport = new FakeSerialTransport { ReadGate = gate };
+        transport.EnqueueReceived(0x41);
+        var session = CreateMediationSession(transport, TimeSpan.FromSeconds(1));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        byte[] buffer = [0x00];
+        var read = Task.Run(() =>
+        {
+            var status = session.ReadBytes(buffer, 0, 1, out var count);
+            return (status, count);
+        });
+        try
+        {
+            Assert.True(transport.ReadEntered.Wait(TimeSpan.FromSeconds(2)));
+            var result = await read.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(TransportSession.OperationResult.TimedOut, result.status);
+            Assert.Equal(0, result.count);
+            buffer[0] = 0x55;
+            session.FinishRetirement();
+            gate.Set();
+            Assert.True(SpinWait.SpinUntil(() => session.RetirementComplete, TimeSpan.FromSeconds(2)));
+            Assert.Equal(0x55, buffer[0]);
+        }
+        finally { gate.Set(); }
+    }
+
+    [Fact]
+    public async Task Late_write_uses_its_original_snapshot_not_the_callers_reused_array()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var transport = new FakeSerialTransport { WriteGate = gate };
+        var session = CreateMediationSession(transport, TimeSpan.FromSeconds(1));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        byte[] buffer = [0x00, 0x41, 0x42, 0x00];
+        var write = Task.Run(() => session.WriteBytes(buffer, 1, 2));
+        try
+        {
+            Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.Equal(TransportSession.OperationResult.TimedOut, await write.WaitAsync(TimeSpan.FromSeconds(3)));
+            buffer[1] = 0x55;
+            buffer[2] = 0x56;
+            gate.Set();
+            Assert.True(transport.WriteExited.Wait(TimeSpan.FromSeconds(2)));
+            Assert.Equal(new byte[] { 0x41, 0x42 }, transport.Writes.Single());
+            Assert.Equal(1, transport.WriteCalls);
+        }
+        finally { gate.Set(); }
+    }
+
+
+    [Fact]
+    public async Task Contended_lane_admission_has_its_own_deadline_and_never_starts_a_second_write()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var transport = new FakeSerialTransport { WriteGate = gate };
+        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"),
+            mediationTimeouts: new TransportSession.MediationTimeouts(
+                TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(250)));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        var first = Task.Run(() => session.WriteBytes([0x41], 0, 1));
+        try
+        {
+            Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            var second = Task.Run(() => session.WriteBytes([0x42], 0, 1));
+            Assert.Equal(TransportSession.OperationResult.TimedOut, await second.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(TransportSession.OperationResult.Quarantined, await first.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.True(session.IsQuarantined);
+            Assert.Equal(1, transport.WriteCalls);
+            Assert.Equal(0, transport.CloseCalls);
+        }
+        finally { gate.Set(); }
+    }
+
+
+    [Fact]
+    public void Returned_serial_timeout_is_an_ordinary_failure_not_a_quarantine_deadline()
+    {
+        var transport = new FakeSerialTransport();
+        var session = CreateMediationSession(transport, TimeSpan.FromSeconds(1));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+        transport.WriteException = new TimeoutException("ordinary serial write timeout");
+        Assert.Equal(TransportSession.OperationResult.Failed, session.WriteBytes([0x41], 0, 1));
+        Assert.IsType<TimeoutException>(session.LastFailure);
+        Assert.False(session.IsQuarantined);
+        transport.WriteException = null;
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.WriteBytes([0x42], 0, 1));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
     }
 
 }

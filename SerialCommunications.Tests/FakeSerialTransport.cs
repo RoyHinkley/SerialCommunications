@@ -42,6 +42,7 @@ internal sealed class FakeSerialTransport : ISerialTransport
 
     public SerialPortSettings? Settings { get; set; }
     public Action<string>? BeforeAcquisitionStage { get; set; }
+    public Action<string>? BeforeMediationOperation { get; set; }
     public Exception? OpenException { get; set; }
     public Exception? DiscardOutException { get; set; }
     public Exception? DiscardInException { get; set; }
@@ -71,15 +72,16 @@ internal sealed class FakeSerialTransport : ISerialTransport
     public int DisposeCalls { get; private set; }
     public int DataReceivedSubscriptions { get; private set; }
     public int PinChangedSubscriptions { get; private set; }
-    public bool IsAvailable { get; set; } = true;
-    public bool IsOpen { get; private set; }
-    public int BytesToRead { get { lock (receiveSync) return receiveBytes.Count; } }
+    private volatile bool isAvailable = true, isOpen, rtsEnable, dtrEnable, ctsHolding, dsrHolding, cdHolding;
+    public bool IsAvailable { get { BeforeMediationOperation?.Invoke("availability"); return isAvailable; } set => isAvailable = value; }
+    public bool IsOpen { get { BeforeMediationOperation?.Invoke("open state"); return isOpen; } private set => isOpen = value; }
+    public int BytesToRead { get { BeforeMediationOperation?.Invoke("bytes available"); lock (receiveSync) return receiveBytes.Count; } }
     public IReadOnlyList<byte[]> Writes { get { lock (writeSync) return writes.Select(w => w.ToArray()).ToArray(); } }
-    public bool RtsEnable { get; set; }
-    public bool DtrEnable { get; set; }
-    public bool CtsHolding { get; set; }
-    public bool DsrHolding { get; set; }
-    public bool CDHolding { get; set; }
+    public bool RtsEnable { get { BeforeMediationOperation?.Invoke("RTS state"); return rtsEnable; } set { BeforeMediationOperation?.Invoke("set RTS"); rtsEnable = value; } }
+    public bool DtrEnable { get { BeforeMediationOperation?.Invoke("DTR state"); return dtrEnable; } set { BeforeMediationOperation?.Invoke("set DTR"); dtrEnable = value; } }
+    public bool CtsHolding { get { BeforeMediationOperation?.Invoke("CTS state"); return ctsHolding; } set => ctsHolding = value; }
+    public bool DsrHolding { get { BeforeMediationOperation?.Invoke("DSR state"); return dsrHolding; } set => dsrHolding = value; }
+    public bool CDHolding { get { BeforeMediationOperation?.Invoke("DCD state"); return cdHolding; } set => cdHolding = value; }
 
     public event SerialDataReceivedEventHandler? DataReceived
     {
@@ -166,6 +168,7 @@ internal sealed class FakeSerialTransport : ISerialTransport
     {
         ReadCalls++;
         ReadEntered.Set();
+        BeforeMediationOperation?.Invoke("read");
         ReadGate?.Wait();
         if (ReadException is not null) throw ReadException;
         lock (receiveSync)
@@ -182,13 +185,14 @@ internal sealed class FakeSerialTransport : ISerialTransport
         WriteEntered.Set();
         try
         {
+            BeforeMediationOperation?.Invoke("write");
             if (WriteGate is not null)
             {
                 var releasedBy = WaitHandle.WaitAny([WriteGate.WaitHandle, closed.WaitHandle]);
                 if (releasedBy == 1) throw new IOException("transport closed while write was blocked");
             }
             if (WriteException is not null) throw WriteException;
-            if (!IsOpen) throw new IOException("transport is closed");
+            if (!isOpen) throw new IOException("transport is closed");
             var written = new byte[count];
             Array.Copy(buffer, offset, written, 0, count);
             lock (writeSync) writes.Add(written);

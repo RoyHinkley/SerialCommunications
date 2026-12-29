@@ -177,4 +177,100 @@ public sealed class SerialChannelRecoveryTests
             Assert.Equal(new byte[] { 0x21, 0x22 }, delivered[0]);
         }
     }
+
+    [Fact]
+    public async Task Readiness_is_managed_while_availability_query_is_blocked()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        using var gate = new ManualResetEventSlim(false);
+        using var entered = new ManualResetEventSlim(false);
+        using var device = new SerialChannel(Settings(), factory)
+            { RecoveryPolicy = new SerialRecoveryPolicy(TimeSpan.FromMilliseconds(20), MaximumAttempts: 0) };
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        device.Error += errors.Enqueue;
+        Assert.True(device.Connect());
+
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name != "availability") return;
+            entered.Set();
+            gate.Wait();
+        };
+
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
+            // Ready, Busy, Idle and Free must not wait for the occupied control lane.
+            var status = await Task.Run(() => (device.Ready, device.Busy, device.Idle, device.Free))
+                .WaitAsync(TimeSpan.FromMilliseconds(500));
+            Assert.Equal((true, false, true, true), status);
+            Assert.True(SpinWait.SpinUntil(() => !device.Ready, TimeSpan.FromSeconds(3)));
+            Assert.True(SpinWait.SpinUntil(() => device.ConnectionState == SerialConnectionState.Unavailable,
+                TimeSpan.FromSeconds(3)));
+            Assert.True(SpinWait.SpinUntil(() => errors.Any(e => e.Contains("transport availability timed out")),
+                TimeSpan.FromSeconds(2)));
+            Assert.True(device.ConnectionRequested);
+            Assert.Equal(0, transport.CloseCalls);
+            Assert.Equal(0, transport.DisposeCalls);
+        }
+        finally { gate.Set(); }
+    }
+
+    [Fact]
+    public void Synchronous_pin_notification_from_control_call_does_not_reenter_driver()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        using var device = new SerialChannel(Settings(), factory);
+        Assert.True(device.Connect());
+        using var changed = new ManualResetEventSlim(false);
+        device.SignalsChanged += state => { if (state.Cts) changed.Set(); };
+        var notified = 0;
+        transport.CtsHolding = true;
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name == "availability" && Interlocked.Exchange(ref notified, 1) == 0)
+                transport.RaisePinChanged();
+        };
+
+        Assert.True(changed.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(device.Ready);
+        Assert.Equal(SerialConnectionState.Connected, device.ConnectionState);
+        Assert.Equal(0, transport.CloseCalls);
+    }
+
+
+    [Fact]
+    public async Task Initial_signal_query_timeout_prevents_connected_publication()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        using var gate = new ManualResetEventSlim(false);
+        using var entered = new ManualResetEventSlim(false);
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name != "RTS state") return;
+            entered.Set();
+            gate.Wait();
+        };
+        using var device = new SerialChannel(Settings(), factory)
+            { RecoveryPolicy = new SerialRecoveryPolicy(TimeSpan.FromMilliseconds(20), MaximumAttempts: 0) };
+        var connected = 0;
+        device.Connected += (_, _) => Interlocked.Increment(ref connected);
+        var connect = Task.Run(device.Connect);
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
+            Assert.False(await connect.WaitAsync(TimeSpan.FromSeconds(4)));
+            Assert.Equal(0, Volatile.Read(ref connected));
+            Assert.Equal(SerialConnectionState.Unavailable, device.ConnectionState);
+            Assert.False(device.Ready);
+            Assert.True(device.ConnectionRequested);
+            Assert.Equal(0, transport.CloseCalls);
+            Assert.Equal(0, transport.DisposeCalls);
+        }
+        finally { gate.Set(); }
+    }
+
 }

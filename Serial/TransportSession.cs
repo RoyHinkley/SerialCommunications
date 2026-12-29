@@ -21,13 +21,24 @@ internal sealed class TransportSession
             TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
     }
 
+    internal sealed record MediationTimeouts(TimeSpan Read, TimeSpan Write, TimeSpan Query, TimeSpan Admission)
+    {
+        internal static MediationTimeouts Default { get; } = new(
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2));
+    }
+
     // This gate protects admission and ownership only. Never invoke transport or consumer code under it.
     private readonly object gate = new();
     private readonly ManualResetEvent drained = new(true);
     private readonly ManualResetEvent quarantineSignal = new(false);
+    private readonly ManualResetEvent mediationStopped = new(false);
     private readonly ISerialTransportFactory factory;
     private readonly SerialPortSettings settings;
     private readonly AcquisitionTimeouts acquisitionTimeouts;
+    private readonly MediationTimeouts mediationTimeouts;
+    private MediationLane? receiveLane, transmitLane, controlLane;
+    private int pendingPinChanges;
     private ISerialTransport? transport;
     private int phase = (int)Phase.Acquisition;
     private int quarantined;
@@ -43,13 +54,19 @@ internal sealed class TransportSession
     public event SerialPinChangedEventHandler? PinChanged;
 
     public TransportSession(ISerialTransportFactory factory, SerialPortSettings settings,
-        AcquisitionTimeouts? acquisitionTimeouts = null)
+        AcquisitionTimeouts? acquisitionTimeouts = null, MediationTimeouts? mediationTimeouts = null)
     {
         this.factory = factory ?? throw new ArgumentNullException(nameof(factory));
         this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
         this.acquisitionTimeouts = acquisitionTimeouts ?? AcquisitionTimeouts.Default;
+        this.mediationTimeouts = mediationTimeouts ?? MediationTimeouts.Default;
+        foreach (var deadline in new[] { this.mediationTimeouts.Read, this.mediationTimeouts.Write,
+                                        this.mediationTimeouts.Query, this.mediationTimeouts.Admission })
+            if (deadline <= TimeSpan.Zero || deadline.TotalMilliseconds > int.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(mediationTimeouts));
     }
 
+    public string EndpointName => settings.PortName;
     public Phase CurrentPhase => (Phase)Volatile.Read(ref phase);
     public bool IsQuarantined => Volatile.Read(ref quarantined) != 0;
     /// <summary>Remains signaled after quarantine. Waiters must not dispose the session's handle.</summary>
@@ -84,56 +101,250 @@ internal sealed class TransportSession
 
     private OperationResult MediationStatus =>
         IsQuarantined ? OperationResult.Quarantined :
-        CurrentPhase == Phase.Mediation ? OperationResult.Succeeded : OperationResult.Rejected;
+        CurrentPhase == Phase.Mediation && Volatile.Read(ref acquisitionAbandoned) == 0
+            ? OperationResult.Succeeded : OperationResult.Rejected;
 
-    private OperationResult Query<T>(Func<ISerialTransport, T> query, out T value)
+    private enum Lane { Receive, Transmit, Control }
+
+    // One reusable worker and one request slot per lane. No queue of outstanding native calls.
+    // Every admitted request reserves the session until the native invocation actually returns.
+    private sealed class MediationLane
+    {
+        private readonly TransportSession owner;
+        private readonly AutoResetEvent slot = new(true);
+        private readonly AutoResetEvent requested = new(false);
+        private readonly ManualResetEvent completed = new(false);
+        private readonly WaitHandle[] admissionWaits, workerWaits, completionWaits;
+        private Action? pending;
+        private Exception? failure;
+        private int callers;
+        private bool exited;
+
+        public MediationLane(TransportSession owner, string name)
+        {
+            this.owner = owner;
+            admissionWaits = [owner.quarantineSignal, owner.mediationStopped, slot];
+            workerWaits = [owner.quarantineSignal, owner.mediationStopped, requested];
+            completionWaits = [owner.quarantineSignal, completed];
+            try
+            {
+                new Thread(Run) { IsBackground = true, Name = $"serial_transport_{name}" }.Start();
+            }
+            catch
+            {
+                slot.Dispose(); requested.Dispose(); completed.Dispose();
+                throw;
+            }
+        }
+
+        // Only dispose the lane's handles once both the worker and every registered caller have left.
+        // Registration is protected by the same gate as the transition out of mediation.
+        private void DisposeIfFinished()
+        {
+            if (!exited || callers != 0) return;
+            slot.Dispose(); requested.Dispose(); completed.Dispose();
+        }
+
+        public OperationResult Invoke<T>(string name, TimeSpan timeout, Func<ISerialTransport, T> operation, out T value)
+        {
+            value = default!;
+            lock (owner.gate)
+            {
+                var status = owner.MediationStatus;
+                if (status != OperationResult.Succeeded) return status;
+                callers++;
+            }
+
+            var ownsSlot = false;
+            try
+            {
+                var admission = WaitHandle.WaitAny(admissionWaits, owner.mediationTimeouts.Admission);
+                if (admission == WaitHandle.WaitTimeout)
+                {
+                    var status = owner.MediationStatus;
+                    if (status != OperationResult.Succeeded) return status;
+                    return owner.MediationTimeout(name, "waiting for execution slot");
+                }
+                if (admission != 2) return owner.MediationStatus;
+                ownsSlot = true;
+
+                T result = default!;
+                lock (owner.gate)
+                {
+                    var status = owner.MediationStatus;
+                    if (status != OperationResult.Succeeded) return status;
+                    var current = owner.transport;
+                    if (current is null) return OperationResult.Rejected;
+                    failure = null;
+                    completed.Reset();
+                    pending = () => result = operation(current);
+                    owner.Admit();
+                    requested.Set();
+                }
+
+                // Ordinary shutdown rejects later admissions but lets this admitted operation
+                // return within its own deadline. Quarantine releases the caller immediately.
+                var wait = WaitHandle.WaitAny(completionWaits, timeout);
+                if (wait == WaitHandle.WaitTimeout)
+                    return owner.MediationTimeout(name, "executing operation");
+                if (wait == 0) return OperationResult.Quarantined;
+
+                lock (owner.gate)
+                {
+                    var status = owner.MediationStatus;
+                    if (status != OperationResult.Succeeded) return status;
+                    if (failure is not null)
+                    {
+                        owner.LastFailure = failure;
+                        return OperationResult.Failed;
+                    }
+                    value = result;
+                    return OperationResult.Succeeded;
+                }
+            }
+            finally
+            {
+                if (ownsSlot) slot.Set();
+                lock (owner.gate)
+                {
+                    callers--;
+                    DisposeIfFinished();
+                }
+            }
+        }
+
+        private void Run()
+        {
+            try
+            {
+                while (true)
+                {
+                    WaitHandle.WaitAny(workerWaits);
+                    Action? operation;
+                    lock (owner.gate)
+                    {
+                        operation = pending;
+                        pending = null;
+                        if (operation is null)
+                        {
+                            if (owner.MediationStatus != OperationResult.Succeeded) return;
+                            continue;
+                        }
+                    }
+
+                    // A request admitted just before shutdown has a reservation. If it has not
+                    // begun execution, skip it on shutdown/quarantine and release the reservation.
+                    Exception? error = null;
+                    try
+                    {
+                        if (owner.MediationStatus == OperationResult.Succeeded) operation();
+                    }
+                    catch (Exception e) { error = e; }
+                    finally
+                    {
+                        lock (owner.gate)
+                        {
+                            failure = error;
+                            owner.Complete();
+                            completed.Set();
+                        }
+                    }
+
+                    // Return to WaitAny even when stopping: a request might have been queued
+                    // immediately after the prior completion, before the stop transition.
+                }
+            }
+            finally
+            {
+                lock (owner.gate)
+                {
+                    exited = true;
+                    DisposeIfFinished();
+                }
+            }
+        }
+    }
+
+    private OperationResult MediationTimeout(string name, string stage)
+    {
+        var reason = $"transport {name} timed out {stage}; OS handle release is unconfirmed.";
+        Quarantine(reason, new TimeoutException(reason));
+        return OperationResult.TimedOut;
+    }
+
+    private OperationResult Query<T>(Lane kind, string name, TimeSpan timeout, Func<ISerialTransport, T> query, out T value)
     {
         value = default!;
-        ISerialTransport current;
+        MediationLane lane;
         lock (gate)
         {
             var status = MediationStatus;
             if (status != OperationResult.Succeeded) return status;
-            if (transport is null) return OperationResult.Rejected;
-            current = transport;
-            Admit();
-        }
-        try
-        {
-            if (IsQuarantined) return OperationResult.Quarantined;
-            var result = query(current);
-            lock (gate)
+            try
             {
-                var status = MediationStatus;
-                if (status == OperationResult.Succeeded) value = result;
-                return status;
+                lane = kind switch
+                {
+                    Lane.Receive => receiveLane ??= new(this, "receive"),
+                    Lane.Transmit => transmitLane ??= new(this, "transmit"),
+                    _ => controlLane ??= new(this, "control")
+                };
+            }
+            catch (Exception e)
+            {
+                LastFailure = e;
+                return OperationResult.Failed;
             }
         }
-        catch (Exception e)
-        {
-            LastFailure = e;
-            return IsQuarantined ? OperationResult.Quarantined : OperationResult.Failed;
-        }
-        finally { Complete(); }
+        return lane.Invoke(name, timeout, query, out value);
     }
 
-    private OperationResult Execute(Action<ISerialTransport> operation) =>
-        Query(current => { operation(current); return true; }, out _);
+    private OperationResult Control<T>(string name, Func<ISerialTransport, T> query, out T value) =>
+        Query(Lane.Control, name, mediationTimeouts.Query, query, out value);
 
-    public OperationResult GetAvailability(out bool value) => Query(p => p.IsAvailable, out value);
-    public OperationResult GetOpen(out bool value) => Query(p => p.IsOpen, out value);
-    public OperationResult GetBytesToRead(out int value) => Query(p => p.BytesToRead, out value);
-    public OperationResult GetRts(out bool value) => Query(p => p.RtsEnable, out value);
-    public OperationResult SetRts(bool value) => Execute(p => p.RtsEnable = value);
-    public OperationResult GetDtr(out bool value) => Query(p => p.DtrEnable, out value);
-    public OperationResult SetDtr(bool value) => Execute(p => p.DtrEnable = value);
-    public OperationResult GetCts(out bool value) => Query(p => p.CtsHolding, out value);
-    public OperationResult GetDsr(out bool value) => Query(p => p.DsrHolding, out value);
-    public OperationResult GetDcd(out bool value) => Query(p => p.CDHolding, out value);
-    public OperationResult ReadBytes(byte[] buffer, int offset, int count, out int bytesRead) =>
-        Query(p => p.Read(buffer, offset, count), out bytesRead);
-    public OperationResult WriteBytes(byte[] buffer, int offset, int count) =>
-        Execute(p => p.Write(buffer, offset, count));
+    public OperationResult GetAvailability(out bool value) => Control("availability", p => p.IsAvailable, out value);
+    public OperationResult GetOpen(out bool value) => Control("open state", p => p.IsOpen, out value);
+    public OperationResult GetBytesToRead(out int value) =>
+        Query(Lane.Receive, "bytes available", mediationTimeouts.Query, p => p.BytesToRead, out value);
+    public OperationResult GetRts(out bool value) => Control("RTS state", p => p.RtsEnable, out value);
+    public OperationResult SetRts(bool value) => Control("set RTS", p => p.RtsEnable = value, out _);
+    public OperationResult GetDtr(out bool value) => Control("DTR state", p => p.DtrEnable, out value);
+    public OperationResult SetDtr(bool value) => Control("set DTR", p => p.DtrEnable = value, out _);
+    public OperationResult GetCts(out bool value) => Control("CTS state", p => p.CtsHolding, out value);
+    public OperationResult GetDsr(out bool value) => Control("DSR state", p => p.DsrHolding, out value);
+    public OperationResult GetDcd(out bool value) => Control("DCD state", p => p.CDHolding, out value);
+
+    public OperationResult ReadBytes(byte[] buffer, int offset, int count, out int bytesRead)
+    {
+        bytesRead = 0;
+        var status = MediationStatus;
+        if (status != OperationResult.Succeeded) return status;
+        // A timed-out native call may still touch its buffer. Never give it the caller's array.
+        var destination = buffer.AsSpan(offset, count);
+        var scratch = new byte[count];
+        status = Query(Lane.Receive, "read", mediationTimeouts.Read, p => p.Read(scratch, 0, count), out var received);
+        if (status != OperationResult.Succeeded) return status;
+        if (received < 0 || received > count)
+        {
+            LastFailure = new IOException($"Transport reported an invalid read count: {received}.");
+            return OperationResult.Failed;
+        }
+        scratch.AsSpan(0, received).CopyTo(destination);
+        bytesRead = received;
+        return status;
+    }
+
+    public OperationResult WriteBytes(byte[] buffer, int offset, int count)
+    {
+        var status = MediationStatus;
+        if (status != OperationResult.Succeeded) return status;
+        var snapshot = buffer.AsSpan(offset, count).ToArray();
+        return Query(Lane.Transmit, "write", mediationTimeouts.Write,
+            p => { p.Write(snapshot, 0, snapshot.Length); return true; }, out _);
+    }
+
+    // Native pin notifications are observations, not invitations to query the transport recursively.
+    // Coalesce pending notification types until the channel's maintenance worker can sample signals.
+    public SerialPinChange TakePinChanges() => (SerialPinChange)Interlocked.Exchange(ref pendingPinChanges, 0);
 
     private void ForwardDataReceived(object sender, SerialDataReceivedEventArgs e)
     {
@@ -144,15 +355,21 @@ internal sealed class TransportSession
     private void ForwardPinChanged(object sender, SerialPinChangedEventArgs e)
     {
         if (MediationStatus == OperationResult.Succeeded)
+        {
+            Interlocked.Or(ref pendingPinChanges, (int)e.EventType);
             PinChanged?.Invoke(this, e);
+        }
     }
 
-    public void Quarantine(string reason)
+    public void Quarantine(string reason) => Quarantine(reason, null);
+
+    private void Quarantine(string reason, Exception? failure)
     {
         Action<TransportSession, string>? handlers;
         lock (gate)
         {
             if (IsQuarantined) return;
+            if (failure is not null) LastFailure = failure;
             Volatile.Write(ref quarantined, 1);
             transport = null;
             DataReceived = null;
@@ -160,6 +377,7 @@ internal sealed class TransportSession
             handlers = Quarantined;
             Quarantined = null;
             quarantineSignal.Set();
+            mediationStopped.Set();
         }
         if (handlers is null) return;
         foreach (Action<TransportSession, string> handler in handlers.GetInvocationList())
@@ -174,7 +392,11 @@ internal sealed class TransportSession
     /// <summary>Stops further acquisition stages, without quarantining an outstanding operation.</summary>
     public void AbandonAcquisition()
     {
-        lock (gate) Volatile.Write(ref acquisitionAbandoned, 1);
+        lock (gate)
+        {
+            Volatile.Write(ref acquisitionAbandoned, 1);
+            mediationStopped.Set();
+        }
     }
 
     // The calling coordinator waits, but the executing worker alone releases its admission.
@@ -202,7 +424,8 @@ internal sealed class TransportSession
             () => AcquisitionStatus == OperationResult.Succeeded);
         if (result.Status == ExternalCallGuard.Outcome.TimedOut)
         {
-            Quarantine($"transport acquisition timed out during {name}; OS handle release is unconfirmed.");
+            var reason = $"transport acquisition timed out during {name}; OS handle release is unconfirmed.";
+            Quarantine(reason, new TimeoutException(reason));
             return OperationResult.TimedOut;
         }
         if (IsQuarantined || result.Status == ExternalCallGuard.Outcome.Quarantined)
@@ -295,6 +518,7 @@ internal sealed class TransportSession
             if (IsQuarantined) return OperationResult.Quarantined;
             if (CurrentPhase is Phase.Shutdown or Phase.Closed) return OperationResult.Rejected;
             Volatile.Write(ref phase, (int)Phase.Shutdown);
+            mediationStopped.Set();
         }
 
         TimeSpan Remaining()
@@ -305,7 +529,8 @@ internal sealed class TransportSession
 
         OperationResult Timeout(string operation)
         {
-            Quarantine($"transport shutdown timed out during {operation}; OS handle release is unconfirmed.");
+            var reason = $"transport shutdown timed out during {operation}; OS handle release is unconfirmed.";
+            Quarantine(reason, new TimeoutException(reason));
             return OperationResult.TimedOut;
         }
 

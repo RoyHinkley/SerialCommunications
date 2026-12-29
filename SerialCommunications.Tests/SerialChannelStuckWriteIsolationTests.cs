@@ -6,6 +6,8 @@ public sealed class SerialChannelStuckWriteIsolationTests
 {
     private static SerialPortSettings Settings() => new("TEST", 115200);
     private static SerialRecoveryPolicy FastRecovery() => new(TimeSpan.FromMilliseconds(20));
+    private static TransportSession.MediationTimeouts LongWriteDeadline() =>
+        new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2));
 
     [Fact]
     public async Task Disconnect_abandons_uninterruptible_old_transmit_worker_without_contaminating_next_session()
@@ -17,7 +19,7 @@ public sealed class SerialChannelStuckWriteIsolationTests
         original.WriteGate = oldWriteGate;
         original.CloseInterruptsBlockedWrite = false;
         original.DisposeInterruptsBlockedWrite = false;
-        using var device = new SerialChannel(Settings(), factory);
+        using var device = new SerialChannel(Settings(), factory, mediationTimeouts: LongWriteDeadline());
 
         Assert.True(device.Connect());
         Assert.True(device.Command(new byte[] { 0x11 }));
@@ -56,7 +58,7 @@ public sealed class SerialChannelStuckWriteIsolationTests
         transport.WriteGate = writeGate;
         transport.CloseInterruptsBlockedWrite = false;
         transport.DisposeInterruptsBlockedWrite = false;
-        var device = new SerialChannel(Settings(), factory);
+        var device = new SerialChannel(Settings(), factory, mediationTimeouts: LongWriteDeadline());
 
         Assert.True(device.Connect());
         Assert.True(device.Command(new byte[] { 0x31 }));
@@ -78,43 +80,51 @@ public sealed class SerialChannelStuckWriteIsolationTests
     }
 
     [Fact]
-    public void Recovery_abandons_uninterruptible_old_transmit_worker_without_contaminating_replacement_session()
+    public async Task Write_deadline_releases_idle_wait_and_recovers_without_availability_loss_or_replay()
     {
         var factory = new FakeSerialTransportFactory();
         var original = factory.Enqueue();
         var replacement = factory.Enqueue();
         using var oldWriteGate = new ManualResetEventSlim(false);
         original.WriteGate = oldWriteGate;
-        original.CloseInterruptsBlockedWrite = false;
-        original.DisposeInterruptsBlockedWrite = false;
         using var device = new SerialChannel(Settings(), factory) { RecoveryPolicy = FastRecovery() };
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        device.Error += errors.Enqueue;
 
-        Assert.True(device.Connect());
-        Assert.True(device.Command(new byte[] { 0x41 }));
-        Assert.True(original.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
-        original.IsAvailable = false;
+        try
+        {
+            Assert.True(device.Connect());
+            Assert.True(device.Command(new byte[] { 0x41 }));
+            Assert.True(original.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            await Task.Run(device.WaitForIdle).WaitAsync(TimeSpan.FromSeconds(4));
 
-        Assert.True(SpinWait.SpinUntil(
-            () => factory.Created.Count >= 2 && device.ConnectionState == SerialConnectionState.Connected,
-            TimeSpan.FromSeconds(8)));
-        Assert.True(device.ConnectionRequested);
-        Assert.True(device.Ready);
-        Assert.False(original.WriteExited.IsSet);
-        Assert.Equal(0, original.CloseCalls);
-        Assert.Equal(0, original.DisposeCalls);
+            Assert.True(SpinWait.SpinUntil(
+                () => factory.Created.Count >= 2 && device.ConnectionState == SerialConnectionState.Connected,
+                TimeSpan.FromSeconds(5)));
+            Assert.True(SpinWait.SpinUntil(() => errors.Any(e => e.Contains("transport write timed out")),
+                TimeSpan.FromSeconds(2)));
+            Assert.True(original.IsAvailable);
+            Assert.True(device.ConnectionRequested);
+            Assert.True(device.Ready);
+            Assert.False(original.WriteExited.IsSet);
+            Assert.Equal(0, original.CloseCalls);
+            Assert.Equal(0, original.DisposeCalls);
+            Assert.Equal(0, replacement.WriteCalls);
+            Assert.Equal(0, device.Telemetry.MessagesTransmitted);
 
-        Assert.True(device.Command(new byte[] { 0x42 }));
-        Assert.True(replacement.WriteExited.Wait(TimeSpan.FromSeconds(2)));
-        Assert.Equal(1, replacement.WriteCalls);
-        Assert.Equal(new byte[] { 0x42 }, replacement.Writes.Single());
+            Assert.True(device.Command(new byte[] { 0x42 }));
+            Assert.True(replacement.WriteExited.Wait(TimeSpan.FromSeconds(2)));
+            Assert.Equal(1, replacement.WriteCalls);
+            Assert.Equal(new byte[] { 0x42 }, replacement.Writes.Single());
 
-        oldWriteGate.Set();
-        Assert.True(original.WriteExited.Wait(TimeSpan.FromSeconds(2)));
-
-        Assert.Equal(1, original.WriteCalls);
-        Assert.Equal(1, replacement.WriteCalls);
-        Assert.Equal(1, device.Telemetry.MessagesTransmitted);
-        Assert.Equal(SerialConnectionState.Connected, device.ConnectionState);
-        Assert.False(device.HaveWork);
+            oldWriteGate.Set();
+            Assert.True(original.WriteExited.Wait(TimeSpan.FromSeconds(2)));
+            Assert.True(SpinWait.SpinUntil(() => device.Telemetry.MessagesTransmitted == 1 && !device.HaveWork,
+                TimeSpan.FromSeconds(2)));
+            Assert.Equal(1, original.WriteCalls);
+            Assert.Equal(1, replacement.WriteCalls);
+            Assert.Equal(SerialConnectionState.Connected, device.ConnectionState);
+        }
+        finally { oldWriteGate.Set(); }
     }
 }

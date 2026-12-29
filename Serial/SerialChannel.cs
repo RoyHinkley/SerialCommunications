@@ -71,7 +71,7 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Raised asynchronously for each framed message admitted by the active invalid-message policy.</summary>
     public event Action<ReceivedData>? DataReceived;
 
-    /// <summary>Raised when the observed modem/control signal state changes.</summary>
+    /// <summary>Raised when the observed modem/control signal state changes; rapidly repeated pin notifications may coalesce before sampling.</summary>
     public event Action<SerialSignalState>? SignalsChanged;
 
     /// <summary>Human-readable operational and diagnostic trace stream.</summary>
@@ -90,7 +90,7 @@ public sealed class SerialChannel : IDisposable
     public bool ConnectionRequested { get; private set; }
 
     /// <summary>Current transport lifecycle state, independent of communications health.</summary>
-    public SerialConnectionState ConnectionState { get; private set; } = SerialConnectionState.Disconnected;
+    public SerialConnectionState ConnectionState { get => connectionState; private set => connectionState = value; }
 
     /// <summary>Whether automatic recovery is actively retrying an unavailable requested connection.</summary>
     public bool RecoveryActive => recoveryActive && !capacityExhausted && ConnectionRequested && ConnectionState == SerialConnectionState.Unavailable;
@@ -101,16 +101,16 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Wall-clock start of the current recovery period, or null before any recovery period has begun.</summary>
     public DateTimeOffset? RecoveryStartedAt { get; private set; }
 
-    /// <summary>Whether the channel currently owns an open transport.</summary>
+    /// <summary>Whether the channel currently owns a usable session according to the latest connection observations.</summary>
+    /// <remarks>Non-blocking managed observation; actual endpoint availability and open state are checked by maintenance.</remarks>
     public bool Ready
     {
         get
         {
             var current = port;
             return ConnectionState == SerialConnectionState.Connected &&
-                   current is not null &&
-                   current.GetOpen(out var isOpen) == TransportSession.OperationResult.Succeeded &&
-                   isOpen;
+                   current is not null && ReferenceEquals(current, port) &&
+                   current.CurrentPhase == TransportSession.Phase.Mediation && !current.IsQuarantined;
         }
     }
 
@@ -135,16 +135,18 @@ public sealed class SerialChannel : IDisposable
     private readonly long instanceNumber = Interlocked.Increment(ref instanceCount);
     private readonly ISerialTransportFactory transportFactory;
     private readonly TransportSession.AcquisitionTimeouts? acquisitionTimeouts;
+    private readonly TransportSession.MediationTimeouts? mediationTimeouts;
     private readonly HashSet<TransportSession> retiredSessions = [];
     private int maximumOutstandingAbandonedSessions = 1;
     private volatile bool capacityExhausted;
     private readonly object lifecycleLock = new();
     private readonly object protocolLock = new();
-    private TransportSession? port;
+    private volatile TransportSession? port;
+    private volatile SerialConnectionState connectionState = SerialConnectionState.Disconnected;
     private SerialMessagePipeline? receivePipeline;
     private volatile bool active;
     private bool disposed;
-    private TxSession? txSession;
+    private volatile TxSession? txSession;
     private AcquisitionAttempt? acquisitionAttempt;
     private Thread? recoveryThread;
     private volatile bool recoveryActive;
@@ -205,11 +207,13 @@ public sealed class SerialChannel : IDisposable
     public SerialChannel(SerialChannelConfiguration configuration) : this(configuration, new SerialPortTransportFactory()) { }
 
     internal SerialChannel(SerialPortSettings portSettings, ISerialTransportFactory transportFactory,
-        TransportSession.AcquisitionTimeouts? acquisitionTimeouts = null)
+        TransportSession.AcquisitionTimeouts? acquisitionTimeouts = null,
+        TransportSession.MediationTimeouts? mediationTimeouts = null)
     {
         PortSettings = portSettings ?? throw new ArgumentNullException(nameof(portSettings));
         this.transportFactory = transportFactory ?? throw new ArgumentNullException(nameof(transportFactory));
         this.acquisitionTimeouts = acquisitionTimeouts;
+        this.mediationTimeouts = mediationTimeouts;
     }
     internal SerialChannel(SerialChannelConfiguration configuration, ISerialTransportFactory transportFactory)
         : this((configuration ?? throw new ArgumentNullException(nameof(configuration))).PortSettings, transportFactory)
@@ -345,23 +349,34 @@ public sealed class SerialChannel : IDisposable
 
     private TransportSession CreateTransportSession()
     {
-        var session = new TransportSession(transportFactory, PortSettings, acquisitionTimeouts);
+        var session = new TransportSession(transportFactory, PortSettings, acquisitionTimeouts, mediationTimeouts);
         session.Quarantined += OnSessionQuarantined;
         return session;
     }
 
     private void OnSessionQuarantined(TransportSession session, string reason)
     {
-        // Wake maintenance before invoking arbitrary diagnostic subscribers.
+        // No consumer code on the quarantine/deadline path. Wake maintenance first, then
+        // deliver the diagnostic independently of the caller that must escape the native hang.
         if (ReferenceEquals(port, session) && ConnectionRequested && !disposed &&
             ConnectionState == SerialConnectionState.Connected)
             try { recoverySignal.Set(); } catch (ObjectDisposedException) { }
-        ReportError($"transport session quarantined: {reason}");
+        var handlers = Error;
+        if (handlers is not null)
+        {
+            var entry = $"SerialChannel @{session.EndpointName} ERROR: transport session quarantined: {reason}";
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                foreach (Action<string> handler in handlers.GetInvocationList())
+                    try { handler(entry); } catch { }
+            });
+        }
     }
 
     private void AcquireTransport(AcquisitionAttempt attempt)
     {
         Exception? failure = null;
+        SerialSignalState? initialSignals = null;
         try
         {
             attempt.Transport.DataReceived += RxDetected;
@@ -369,6 +384,16 @@ public sealed class SerialChannel : IDisposable
             var result = attempt.Transport.Acquire();
             if (result != TransportSession.OperationResult.Succeeded)
                 failure = attempt.Transport.LastFailure ?? new IOException($"transport acquisition returned {result}.");
+            else
+            {
+                // Verify the open state and sample the initial signals before publication, without
+                // holding lifecycleLock. An ordinary modem-query error is not a transport loss.
+                result = attempt.Transport.GetOpen(out var isOpen);
+                if (result != TransportSession.OperationResult.Succeeded || !isOpen)
+                    failure = attempt.Transport.LastFailure ?? new IOException($"transport open-state verification returned {result}, open={isOpen}.");
+                else if (TryReadSignals(attempt.Transport, false, out var state))
+                    initialSignals = state;
+            }
         }
         catch (Exception e) { failure = e; }
 
@@ -396,7 +421,7 @@ public sealed class SerialChannel : IDisposable
                     repeatedRecoveryFailures = 0;
                 }
                 else ReportTrace("connected.");
-                PublishSignals(true);
+                if (initialSignals is { } state) PublishSignalState(state, force: true);
                 Dispatch(Connected, nameof(Connected));
                 published = true;
             }
@@ -471,8 +496,20 @@ public sealed class SerialChannel : IDisposable
         }
     }
 
-    /// <summary>Blocks until the channel is not busy transmitting; disconnected channels are already idle.</summary>
-    public void WaitForIdle() { ThrowIfDisposed(); while (!Idle) Thread.Sleep(5); }
+    /// <summary>Waits for transmit work in the current session to become idle, stop, or be quarantined.</summary>
+    public void WaitForIdle()
+    {
+        ThrowIfDisposed();
+        var session = txSession;
+        if (session is null) return;
+        WaitHandle[] waits = [session.Transport.QuarantineSignal, session.StopSignal];
+        try
+        {
+            while (ReferenceEquals(txSession, session) && session.Active && Ready && session.HaveWork)
+                if (WaitHandle.WaitAny(waits, 5) != WaitHandle.WaitTimeout) return;
+        }
+        catch (ObjectDisposedException) when (!session.Active) { }
+    }
 
     private void StartConnectionMaintenance()
     {
@@ -511,60 +548,82 @@ public sealed class SerialChannel : IDisposable
                 if (!recoveryActive) break;
 
                 AcquisitionAttempt? attempt = null;
+                TransportSession? observed = null;
                 lock (lifecycleLock)
                 {
                     if (disposed || !ConnectionRequested) break;
                     retiredSessions.RemoveWhere(s => s.RetirementComplete);
                     if (ConnectionState == SerialConnectionState.Connected)
+                        observed = port;
+                    else if (ConnectionState == SerialConnectionState.Unavailable)
                     {
-                        bool available;
+                        SerialRecoveryPolicy policy;
                         try
                         {
-                            var current = port;
-                            if (current is null) continue;
-                            if (current.IsQuarantined)
+                            policy = RecoveryPolicy;
+                            if (!policy.AllowsAttempt(RecoveryAttempts, recoverySw.Elapsed))
                             {
-                                HandleTransportUnavailable();
-                                continue;
+                                ReportTrace($"automatic recovery stopped after {RecoveryAttempts} attempt{(RecoveryAttempts == 1 ? "" : "s")} and {recoverySw.Elapsed.TotalSeconds:0.0} s; connection remains requested and unavailable.");
+                                recoveryActive = false;
+                                break;
                             }
-                            var status = current.GetAvailability(out var isAvailable);
-                            if (status == TransportSession.OperationResult.Quarantined)
-                            {
-                                HandleTransportUnavailable();
-                                continue;
-                            }
-                            if (status != TransportSession.OperationResult.Succeeded)
-                            {
-                                ReportError($"transport availability query {status}: {current.LastFailure?.Message}");
-                                continue;
-                            }
-                            available = isAvailable;
                         }
-                        catch (Exception e) { ReportError($"transport availability check exception: {e.Message}"); continue; }
-                        if (!available) HandleTransportUnavailable();
-                        continue;
+                        catch (Exception e) { ReportError($"recovery policy invalid: {e.Message}"); recoveryActive = false; break; }
+                        attempt = StartAcquisition(true);
                     }
-                    if (ConnectionState != SerialConnectionState.Unavailable) continue;
-                    SerialRecoveryPolicy policy;
-                    try
-                    {
-                        policy = RecoveryPolicy;
-                        if (!policy.AllowsAttempt(RecoveryAttempts, recoverySw.Elapsed))
-                        {
-                            ReportTrace($"automatic recovery stopped after {RecoveryAttempts} attempt{(RecoveryAttempts == 1 ? "" : "s")} and {recoverySw.Elapsed.TotalSeconds:0.0} s; connection remains requested and unavailable.");
-                            recoveryActive = false;
-                            break;
-                        }
-                    }
-                    catch (Exception e) { ReportError($"recovery policy invalid: {e.Message}"); recoveryActive = false; break; }
-                    attempt = StartAcquisition(true);
                 }
+                if (observed is not null) CheckConnection(observed);
                 attempt?.Completion.Wait();
             }
         }
         catch (ObjectDisposedException) when (disposed) { }
         catch (Exception e) { ReportError($"connection maintenance exception: {e}"); }
         finally { ReportTrace("ending connection maintenance thread.", TraceFlags.Detail); }
+    }
+
+    private void CheckConnection(TransportSession observed)
+    {
+        // Never hold the lifecycle lock across an external status query. Revalidate identity
+        // before applying the observation; a disconnect/replacement may have won the race.
+        var unavailable = observed.IsQuarantined;
+        SerialSignalState? signals = null;
+        if (!unavailable)
+        {
+            var status = observed.GetAvailability(out var available);
+            if (status == TransportSession.OperationResult.Succeeded)
+            {
+                unavailable = !available;
+                if (available)
+                {
+                    status = observed.GetOpen(out var open);
+                    if (status == TransportSession.OperationResult.Succeeded)
+                    {
+                        unavailable = !open;
+                        if (open)
+                        {
+                            var changes = observed.TakePinChanges();
+                            if (changes != 0)
+                            {
+                                ReportTrace($"pin changed: {changes}", TraceFlags.Detail | TraceFlags.Noisy);
+                                if (TryReadSignals(observed, (changes & SerialPinChange.Ring) != 0, out var state))
+                                    signals = state;
+                            }
+                        }
+                    }
+                }
+            }
+            if (status == TransportSession.OperationResult.Failed && ReferenceEquals(port, observed))
+                ReportError($"transport status query {status}: {observed.LastFailure?.Message}");
+            unavailable |= observed.IsQuarantined;
+        }
+
+        lock (lifecycleLock)
+        {
+            if (disposed || !ConnectionRequested || !ReferenceEquals(port, observed) ||
+                ConnectionState != SerialConnectionState.Connected) return;
+            if (unavailable || observed.IsQuarantined) HandleTransportUnavailable();
+            else if (signals is { } state) PublishSignalState(state);
+        }
     }
 
     private void HandleTransportUnavailable()
@@ -819,29 +878,32 @@ public sealed class SerialChannel : IDisposable
     private void PinChanged(object sender, SerialPinChangedEventArgs e)
     {
         if (!ReferenceEquals(sender, port)) return;
-        ReportTrace($"pin changed: {e.EventType}", TraceFlags.Detail | TraceFlags.Noisy);
-        PublishSignals(ring: e.EventType == SerialPinChange.Ring);
+        // The session records the notification; native callback threads must not wait for
+        // a lane which could itself be blocked inside a driver callback.
+        try { recoverySignal.Set(); } catch (ObjectDisposedException) { }
     }
-    private void PublishSignals(bool force = false, bool ring = false)
+
+    private static bool TryReadSignals(TransportSession p, bool ring, out SerialSignalState state)
     {
-        var p = port;
-        if (p is null || p.GetOpen(out var isOpen) != TransportSession.OperationResult.Succeeded || !isOpen) return;
-        try
-        {
-            if (p.GetRts(out var rts) != TransportSession.OperationResult.Succeeded ||
-                p.GetCts(out var cts) != TransportSession.OperationResult.Succeeded ||
-                p.GetDtr(out var dtr) != TransportSession.OperationResult.Succeeded ||
-                p.GetDsr(out var dsr) != TransportSession.OperationResult.Succeeded ||
-                p.GetDcd(out var dcd) != TransportSession.OperationResult.Succeeded) return;
-            var state = new SerialSignalState(rts, cts, dtr, dsr, dcd, ring);
-            if (!force && lastSignalState == state) return;
-            lastSignalState = state;
-            ReportTrace($"signals: {state}", TraceFlags.Detail | TraceFlags.Noisy);
-            var handlers = SignalsChanged; if (handlers is null) return;
-            foreach (Action<SerialSignalState> handler in handlers.GetInvocationList())
-                try { handler(state); } catch (Exception e) { ReportTrace($"SignalsChanged subscriber exception: {e}", TraceFlags.Detail); }
-        }
-        catch (Exception e) { ReportError($"signal state exception: {e.Message}"); }
+        state = default;
+        if (p.GetRts(out var rts) != TransportSession.OperationResult.Succeeded ||
+            p.GetCts(out var cts) != TransportSession.OperationResult.Succeeded ||
+            p.GetDtr(out var dtr) != TransportSession.OperationResult.Succeeded ||
+            p.GetDsr(out var dsr) != TransportSession.OperationResult.Succeeded ||
+            p.GetDcd(out var dcd) != TransportSession.OperationResult.Succeeded) return false;
+        state = new SerialSignalState(rts, cts, dtr, dsr, dcd, ring);
+        return true;
+    }
+
+    // Only publish a snapshot after the current session has been checked under lifecycleLock.
+    private void PublishSignalState(SerialSignalState state, bool force = false)
+    {
+        if (!force && lastSignalState == state) return;
+        lastSignalState = state;
+        ReportTrace($"signals: {state}", TraceFlags.Detail | TraceFlags.Noisy);
+        var handlers = SignalsChanged; if (handlers is null) return;
+        foreach (Action<SerialSignalState> handler in handlers.GetInvocationList())
+            try { handler(state); } catch (Exception e) { ReportTrace($"SignalsChanged subscriber exception: {e}", TraceFlags.Detail); }
     }
     private void DispatchData(ReceivedData data)
     {
