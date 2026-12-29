@@ -21,35 +21,46 @@ public sealed class SerialChannelStuckWriteIsolationTests
         original.DisposeInterruptsBlockedWrite = false;
         using var device = new SerialChannel(Settings(), factory, mediationTimeouts: LongWriteDeadline());
 
-        Assert.True(device.Connect());
-        Assert.True(device.Command(new byte[] { 0x11 }));
-        Assert.True(original.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+        try
+        {
+            Assert.True(device.Connect());
+            var blocked = device.CommandAsync(new byte[] { 0x11 });
+            Assert.True(original.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            var pending = device.CommandAsync(new byte[] { 0x12 });
 
-        var idleWaiters = Task.WhenAll(Task.Run(device.WaitForIdle), Task.Run(device.WaitForIdle));
-        var disconnect = Task.Run(device.Disconnect);
-        await idleWaiters.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.False(original.WriteExited.IsSet);
-        Assert.False(await disconnect.WaitAsync(TimeSpan.FromSeconds(8)));
-        Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
-        Assert.False(device.ConnectionRequested);
-        Assert.Equal(0, original.CloseCalls);
-        Assert.Equal(0, original.DisposeCalls);
-        Assert.False(original.WriteExited.IsSet);
+            var idleWaiters = Task.WhenAll(Task.Run(device.WaitForIdle), Task.Run(device.WaitForIdle));
+            var disconnect = Task.Run(device.Disconnect);
+            await idleWaiters.WaitAsync(TimeSpan.FromSeconds(2));
+            var blockedResult = await blocked.WaitAsync(TimeSpan.FromSeconds(2));
+            var pendingResult = await pending.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(new TransmissionResult(TransmissionStatus.Abandoned, true), blockedResult);
+            Assert.Equal(new TransmissionResult(TransmissionStatus.Abandoned, false), pendingResult);
+            Assert.False(original.WriteExited.IsSet);
+            Assert.False(await disconnect.WaitAsync(TimeSpan.FromSeconds(8)));
+            Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
+            Assert.False(device.ConnectionRequested);
+            Assert.Equal(0, original.CloseCalls);
+            Assert.Equal(0, original.DisposeCalls);
+            Assert.False(original.WriteExited.IsSet);
 
-        Assert.True(device.Connect());
-        Assert.True(device.Command(new byte[] { 0x22 }));
-        Assert.True(replacement.WriteExited.Wait(TimeSpan.FromSeconds(2)));
-        Assert.Equal(1, replacement.WriteCalls);
-        Assert.True(SpinWait.SpinUntil(() => !device.HaveWork, TimeSpan.FromSeconds(2)));
+            Assert.True(device.Connect());
+            Assert.True(device.Command(new byte[] { 0x22 }));
+            Assert.True(replacement.WriteExited.Wait(TimeSpan.FromSeconds(2)));
+            Assert.Equal(1, replacement.WriteCalls);
+            Assert.True(SpinWait.SpinUntil(() => !device.HaveWork, TimeSpan.FromSeconds(2)));
 
-        oldWriteGate.Set();
-        Assert.True(original.WriteExited.Wait(TimeSpan.FromSeconds(2)));
+            oldWriteGate.Set();
+            Assert.True(original.WriteExited.Wait(TimeSpan.FromSeconds(2)));
+            Assert.Equal(blockedResult, await blocked);
+            Assert.Equal(pendingResult, await pending);
 
-        Assert.Equal(1, original.WriteCalls);
-        Assert.Equal(1, replacement.WriteCalls);
-        Assert.Equal(SerialConnectionState.Connected, device.ConnectionState);
-        Assert.True(device.Ready);
-        Assert.False(device.HaveWork);
+            Assert.Equal(1, original.WriteCalls);
+            Assert.Equal(1, replacement.WriteCalls);
+            Assert.Equal(SerialConnectionState.Connected, device.ConnectionState);
+            Assert.True(device.Ready);
+            Assert.False(device.HaveWork);
+        }
+        finally { oldWriteGate.Set(); }
     }
 
     [Fact]
@@ -139,15 +150,22 @@ public sealed class SerialChannelStuckWriteIsolationTests
         var replacement = factory.Enqueue();
         using var oldWriteGate = new ManualResetEventSlim(false);
         original.WriteGate = oldWriteGate;
-        using var device = new SerialChannel(Settings(), factory) { RecoveryPolicy = FastRecovery() };
+        var deadlines = new TransportSession.MediationTimeouts(
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2));
+        using var device = new SerialChannel(Settings(), factory, mediationTimeouts: deadlines) { RecoveryPolicy = FastRecovery() };
         var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
         device.Error += errors.Enqueue;
 
         try
         {
             Assert.True(device.Connect());
-            Assert.True(device.Command(new byte[] { 0x41 }));
+            var blocked = device.CommandAsync(new byte[] { 0x41 });
             Assert.True(original.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            var pending = device.CommandAsync(new byte[] { 0x43 });
+            var blockedResult = await blocked.WaitAsync(TimeSpan.FromSeconds(5));
+            var pendingResult = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(new TransmissionResult(TransmissionStatus.Quarantined, true), blockedResult);
+            Assert.Equal(new TransmissionResult(TransmissionStatus.Quarantined, false), pendingResult);
             await Task.Run(device.WaitForIdle).WaitAsync(TimeSpan.FromSeconds(4));
 
             Assert.True(SpinWait.SpinUntil(
@@ -176,6 +194,8 @@ public sealed class SerialChannelStuckWriteIsolationTests
             Assert.Equal(1, original.WriteCalls);
             Assert.Equal(1, replacement.WriteCalls);
             Assert.Equal(SerialConnectionState.Connected, device.ConnectionState);
+            Assert.Equal(blockedResult, await blocked);
+            Assert.Equal(pendingResult, await pending);
         }
         finally { oldWriteGate.Set(); }
     }

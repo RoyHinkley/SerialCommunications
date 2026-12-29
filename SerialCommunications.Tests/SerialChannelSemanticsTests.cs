@@ -68,11 +68,13 @@ public sealed class SerialChannelSemanticsTests
             Assert.True(session.HaveWork);
 
             Assert.True(session.TryEnqueue(new byte[] { 0x42 }));
-            session.CompleteCommand();
+            Assert.True(session.TryBeginWrite());
+            session.CompleteCommand(TransmissionStatus.Written);
             Assert.True(session.HaveWork);
             Assert.Equal(new byte[] { 0x42 }, session.TakeNext());
             Assert.True(session.HaveWork);
-            session.CompleteCommand();
+            Assert.True(session.TryBeginWrite());
+            session.CompleteCommand(TransmissionStatus.Written);
             Assert.False(session.HaveWork);
 
             Assert.True(session.TryEnqueue(new byte[] { 0x43 }));
@@ -82,7 +84,7 @@ public sealed class SerialChannelSemanticsTests
             Assert.False(session.HaveWork);
             Assert.False(session.TryEnqueue(new byte[] { 0x45 }));
             Assert.Null(session.TakeNext());
-            session.CompleteCommand(); // A late completion cannot revive abandoned work.
+            session.CompleteCommand(TransmissionStatus.Written); // A late completion cannot revive abandoned work.
             Assert.False(session.HaveWork);
             session.Dispose();
             Assert.False(session.TryEnqueue(new byte[] { 0x46 }));
@@ -329,12 +331,18 @@ public sealed class SerialChannelSemanticsTests
 
         try
         {
-            Assert.True(channel.Command(new byte[] { 0x41, 0x42, 0x43 }));
+            var failed = channel.CommandAsync(new byte[] { 0x41, 0x42, 0x43 });
             await failingWriteEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            Assert.True(channel.Command(new byte[] { 0x51, 0x52 }));
+            var following = channel.CommandAsync(new byte[] { 0x51, 0x52 });
             Assert.True(channel.HaveWork);
 
             releaseFailure.TrySetResult(true);
+            var failedResult = await failed.WaitAsync(TimeSpan.FromSeconds(2));
+            var followingResult = await following.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(TransmissionStatus.Failed, failedResult.Status);
+            Assert.True(failedResult.WriteRequested);
+            Assert.IsType<TimeoutException>(failedResult.Failure?.InnerException);
+            Assert.Equal(new TransmissionResult(TransmissionStatus.Written, true), followingResult);
             await Task.Run(channel.WaitForIdle).WaitAsync(TimeSpan.FromSeconds(2));
 
             Assert.False(channel.HaveWork);

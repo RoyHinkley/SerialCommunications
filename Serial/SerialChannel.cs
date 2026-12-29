@@ -88,7 +88,7 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Reports communications-layer errors and rejected operations without throwing them through worker threads.</summary>
     public event Action<string>? Error;
 
-    /// <summary>Elapsed milliseconds since the current transmit session's last completed write or session start.</summary>
+    /// <summary>Elapsed milliseconds since the current transmit session's last returned write attempt or session start.</summary>
     public double MillisecondsSinceLastTx => txSession?.Stopwatch.Elapsed.TotalMilliseconds ?? 0;
 
     /// <summary>Elapsed milliseconds since bytes were last acquired; zero until the receive stopwatch has run.</summary>
@@ -168,7 +168,13 @@ public sealed class SerialChannel : IDisposable
     internal sealed class TxSession(TransportSession transport, SerialProtocolSettings protocolSettings) : IDisposable
     {
         private readonly object gate = new();
-        private Queue<byte[]>? queue = new();
+        private readonly record struct PendingCommand(byte[] Payload, TaskCompletionSource<TransmissionResult>? Completion);
+        private Queue<PendingCommand>? queue = new();
+        // Keep only tracked completions separately, so stop drops the entire payload queue without
+        // retaining or traversing it on the lifecycle/quarantine path.
+        private HashSet<TaskCompletionSource<TransmissionResult>>? queuedCompletions;
+        private PendingCommand? inProgress;
+        private bool writeRequested;
         private int active = 1;
         // Counts queued commands plus the one owned by the transmit worker. Dequeue does not change it.
         private int outstanding;
@@ -186,12 +192,13 @@ public sealed class SerialChannel : IDisposable
         public bool HaveWork => Active && !Transport.IsQuarantined && Volatile.Read(ref outstanding) != 0;
         public void SetProtocolSettings(SerialProtocolSettings value) => Volatile.Write(ref protocolSettings, value);
 
-        public bool TryEnqueue(byte[] command)
+        public bool TryEnqueue(byte[] command, TaskCompletionSource<TransmissionResult>? completion = null)
         {
             lock (gate)
             {
                 if (queue is null || Transport.IsQuarantined) return false;
-                queue.Enqueue(command);
+                queue.Enqueue(new PendingCommand(command, completion));
+                if (completion is not null) (queuedCompletions ??= []).Add(completion);
                 idleSignal.Reset();
                 Volatile.Write(ref outstanding, outstanding + 1);
                 Signal.Set();
@@ -202,19 +209,58 @@ public sealed class SerialChannel : IDisposable
         public byte[]? TakeNext()
         {
             lock (gate)
-                return queue is not null && !Transport.IsQuarantined && queue.TryDequeue(out var command)
-                    ? command : null;
+            {
+                if (queue is null || Transport.IsQuarantined || !queue.TryDequeue(out var command)) return null;
+                Debug.Assert(inProgress is null);
+                inProgress = command;
+                writeRequested = false;
+                if (command.Completion is not null) queuedCompletions!.Remove(command.Completion);
+                return command.Payload;
+            }
         }
 
-        public void CompleteCommand()
+        // Serialize write authorization with stop. A stopped command reported as not requested
+        // cannot subsequently authorize a write. Authorization does not prove a native invocation.
+        public bool TryBeginWrite()
         {
             lock (gate)
             {
-                if (queue is null) return; // Stop already abandoned the outstanding work.
-                Debug.Assert(outstanding > 0);
+                if (queue is null || inProgress is null || Transport.IsQuarantined) return false;
+                writeRequested = true;
+                return true;
+            }
+        }
+
+        public TransmissionResult? CompleteCommand(TransmissionStatus status, Exception? failure = null,
+            SerialChannelTelemetry? telemetry = null)
+        {
+            TaskCompletionSource<TransmissionResult>? completion;
+            TransmissionResult result;
+            lock (gate)
+            {
+                if (inProgress is not { } command) return null; // Stop already owns the terminal outcome.
+                Debug.Assert(queue is not null && outstanding > 0);
+                if (Transport.IsQuarantined) status = TransmissionStatus.Quarantined;
+                result = new(status, writeRequested, status == TransmissionStatus.Failed ? failure : null);
+                completion = command.Completion;
+                inProgress = null;
+                writeRequested = false;
+                // Count a successful terminal outcome before exposing idle to observers.
+                if (status == TransmissionStatus.Written) telemetry?.RecordMessageTransmitted();
                 Volatile.Write(ref outstanding, outstanding - 1);
                 if (outstanding == 0) idleSignal.Set();
             }
+            PublishOutcome(completion, result);
+            return result;
+        }
+
+        // A consumer may supply a custom continuation scheduler/context. Complete on the pool,
+        // never on a communications worker or while its locks are held, independently of event delivery.
+        private static void PublishOutcome(TaskCompletionSource<TransmissionResult>? completion, TransmissionResult result)
+        {
+            if (completion is null) return;
+            ThreadPool.UnsafeQueueUserWorkItem(static item => { item.Completion.TrySetResult(item.Result); },
+                (Completion: completion, Result: result), preferLocal: false);
         }
 
         public void WaitForIdle()
@@ -242,15 +288,33 @@ public sealed class SerialChannel : IDisposable
 
         public void Stop()
         {
+            HashSet<TaskCompletionSource<TransmissionResult>>? abandoned;
+            TaskCompletionSource<TransmissionResult>? activeCompletion;
+            TransmissionResult activeResult, queuedResult;
             lock (gate)
             {
                 if (!Active) return;
                 Volatile.Write(ref active, 0);
-                queue = null; // Abandon the old queue without walking its contents under a lifecycle lock.
+                var status = Transport.IsQuarantined ? TransmissionStatus.Quarantined : TransmissionStatus.Abandoned;
+                activeResult = new(status, writeRequested);
+                queuedResult = new(status, false);
+                activeCompletion = inProgress?.Completion;
+                abandoned = queuedCompletions;
+                inProgress = null;
+                writeRequested = false;
+                queuedCompletions = null;
+                queue = null; // Drop payload references without walking the queue under a lifecycle lock.
                 Volatile.Write(ref outstanding, 0);
                 StopSignal.Set();
                 Signal.Set();
             }
+
+            PublishOutcome(activeCompletion, activeResult);
+            if (abandoned is { Count: > 0 })
+                ThreadPool.UnsafeQueueUserWorkItem(static item =>
+                {
+                    foreach (var completion in item.Completions) PublishOutcome(completion, item.Result);
+                }, (Completions: abandoned, Result: queuedResult), preferLocal: false);
         }
 
         // The worker and registered idle waiters share these handles. No new waiter or producer
@@ -348,7 +412,26 @@ public sealed class SerialChannel : IDisposable
     /// <remarks>Admission is not proof of delivery. A returned write failure abandons the entire command without retry and reports an error;
     /// delivery may be partial or otherwise indeterminate. Later queued commands may proceed in a healthy session. Outstanding commands
     /// are abandoned on retirement, not carried over to a replacement session. Any retry policy belongs to the consumer.</remarks>
-    public bool Command(ReadOnlySpan<byte> command)
+    public bool Command(ReadOnlySpan<byte> command) => TrySubmitCommand(command, null);
+
+    /// <summary>Submits one command and returns a task for its individual communications-layer outcome.</summary>
+    /// <remarks>
+    /// Uses the same admission, framing and pacing rules as <see cref="Command"/>; the payload is copied before returning.
+    /// Ordinary operational failures and rejection are outcomes, not faulted tasks. As with <see cref="Command"/>, calling
+    /// after disposal throws. Retirement or quarantine settles all accepted submissions, including queued commands,
+    /// without waiting for an outstanding native write. Task continuations are independent of serial workers and event delivery.
+    /// Result tasks may complete out of order or after <see cref="WaitForIdle"/> returns; neither indicates instrument acknowledgement.
+    /// Cancelling a wait for this task does not cancel the submitted command.
+    /// </remarks>
+    public Task<TransmissionResult> CommandAsync(ReadOnlySpan<byte> command)
+    {
+        var completion = new TaskCompletionSource<TransmissionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!TrySubmitCommand(command, completion))
+            return Task.FromResult(new TransmissionResult(TransmissionStatus.Rejected, false));
+        return completion.Task;
+    }
+
+    private bool TrySubmitCommand(ReadOnlySpan<byte> command, TaskCompletionSource<TransmissionResult>? completion)
     {
         ThrowIfDisposed();
         if (command.IsEmpty) return false;
@@ -356,7 +439,7 @@ public sealed class SerialChannel : IDisposable
         if (session is null || !session.Active || !IsReady(session.Transport)) return false;
         var bytes = command.ToArray();
         ReportTrace($"received Command \"{BinaryDataFormatter.ToEscapedText(bytes)}\"", TraceFlags.Detail);
-        return session.TryEnqueue(bytes);
+        return session.TryEnqueue(bytes, completion);
     }
 
     /// <summary>Applies protocol settings immediately when safe, otherwise stages them for the next receive-message boundary.</summary>
@@ -499,6 +582,10 @@ public sealed class SerialChannel : IDisposable
 
     private void OnSessionQuarantined(TransportSession session, string reason)
     {
+        // Stop tracked transmit work independently of maintenance or a stalled transmit worker.
+        // Do not enter the transmit or lifecycle lock on this quarantine notification path.
+        if (txSession is { } transmit && ReferenceEquals(transmit.Transport, session))
+            ThreadPool.UnsafeQueueUserWorkItem(static old => old.Stop(), transmit, preferLocal: false);
         // Wake maintenance before queuing the diagnostic. No consumer code runs on this path.
         var cycle = maintenance;
         if (ReferenceEquals(port, session) && ConnectionRequested && !disposed &&
@@ -946,26 +1033,32 @@ public sealed class SerialChannel : IDisposable
                     continue;
                 }
 
-                // Exactly one terminal accounting action for every command taken from this queue,
-                // including ordinary write failure, a stop during pacing, and quarantine.
+                // Exactly one terminal accounting action for every command taken from this queue.
+                // Stop may already have decided its outcome; completion then cannot revise it.
+                var status = TransmissionStatus.Abandoned;
+                Exception? failure = null;
+                byte[]? wire = null;
                 try
                 {
                     var millisecondsBetweenMessages = MillisecondsBetweenMessages;
                     var millisecondsBetweenBytes = MillisecondsBetweenBytes;
-                    var wire = session.ProtocolSettings.EncodeFrame(command);
-                    if (TransmitFrame(session, wire, millisecondsBetweenMessages, millisecondsBetweenBytes, pacingWaits) &&
-                        CanTransmit(session))
-                    {
-                        Telemetry.RecordMessageTransmitted();
-                        ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(wire)}");
-                    }
+                    wire = session.ProtocolSettings.EncodeFrame(command);
+                    if (TransmitFrame(session, wire, millisecondsBetweenMessages, millisecondsBetweenBytes, pacingWaits))
+                        status = TransmissionStatus.Written;
                 }
                 catch (Exception e)
                 {
-                    if (CanTransmit(session))
-                        ReportError($"transmit exception: command abandoned without retry; delivery is indeterminate. {e}");
+                    status = TransmissionStatus.Failed;
+                    failure = e;
                 }
-                finally { session.CompleteCommand(); }
+                finally
+                {
+                    var result = session.CompleteCommand(status, failure, Telemetry);
+                    if (result is { Status: TransmissionStatus.Written })
+                        ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(wire!)}");
+                    else if (result is { Status: TransmissionStatus.Failed })
+                        ReportError($"transmit exception: command abandoned without retry; delivery is indeterminate. {failure}");
+                }
             }
         }
         catch (Exception e) { if (CanTransmit(session)) ReportError($"fatal Transmit exception: {e}"); }
@@ -1000,7 +1093,7 @@ public sealed class SerialChannel : IDisposable
 
     private static bool WriteOnce(TxSession session, byte[] wire, int offset, int count)
     {
-        if (!CanTransmit(session)) return false;
+        if (!session.TryBeginWrite()) return false;
         var status = session.Transport.WriteBytes(wire, offset, count, out var failure);
         // A failed operation may have transmitted bytes. Apply the configured pacing to the
         // next command from the return of this attempt, just as after a successful write.
