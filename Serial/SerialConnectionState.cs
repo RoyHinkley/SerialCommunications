@@ -18,7 +18,7 @@ public enum SerialConnectionState
     /// <summary>The configured serial transport is open and owned by the channel.</summary>
     Connected,
 
-    /// <summary>The channel is intentionally stopping workers and releasing its serial transport.</summary>
+    /// <summary>The channel is stopping workers and releasing a previous serial session, intentionally or after transport loss.</summary>
     Disconnecting,
 
     /// <summary>

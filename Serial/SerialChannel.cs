@@ -32,6 +32,9 @@ public sealed class SerialChannel : IDisposable
 {
     private static readonly TimeSpan AvailabilityPollInterval = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan WorkerJoinTimeout = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan TransportShutdownTimeout = TimeSpan.FromSeconds(5);
+    // Transport shutdown, two worker joins, and a small coordination margin.
+    private static readonly TimeSpan RetirementWaitTimeout = TimeSpan.FromSeconds(6);
     private static long instanceCount;
 
     /// <summary>Port settings used for subsequent acquisitions.</summary>
@@ -92,13 +95,13 @@ public sealed class SerialChannel : IDisposable
     public double MillisecondsSinceLastRx => rxSw.Elapsed.TotalMilliseconds;
 
     /// <summary>Whether the caller currently intends this channel to remain connected.</summary>
-    public bool ConnectionRequested { get; private set; }
+    public bool ConnectionRequested { get => connectionRequested; private set => connectionRequested = value; }
 
     /// <summary>Current transport lifecycle state, independent of communications health.</summary>
     public SerialConnectionState ConnectionState { get => connectionState; private set => connectionState = value; }
 
     /// <summary>Whether automatic recovery is actively retrying an unavailable requested connection.</summary>
-    public bool RecoveryActive => recoveryActive && !capacityExhausted && ConnectionRequested && ConnectionState == SerialConnectionState.Unavailable;
+    public bool RecoveryActive => maintenance?.Active == true && !capacityExhausted && ConnectionRequested && ConnectionState == SerialConnectionState.Unavailable;
 
     /// <summary>Attempts made in the current recovery period; reset when a new period begins.</summary>
     public int RecoveryAttempts { get; private set; }
@@ -153,14 +156,13 @@ public sealed class SerialChannel : IDisposable
     });
     private volatile TransportSession? port;
     private volatile SerialConnectionState connectionState = SerialConnectionState.Disconnected;
-    private SerialMessagePipeline? receivePipeline;
-    private volatile bool active;
-    private bool disposed;
+    private volatile SerialMessagePipeline? receivePipeline;
+    private volatile bool disposed;
+    private volatile bool connectionRequested;
     private volatile TxSession? txSession;
     private AcquisitionAttempt? acquisitionAttempt;
-    private Thread? recoveryThread;
-    private volatile bool recoveryActive;
-    private readonly AutoResetEvent recoverySignal = new(false);
+    private volatile MaintenanceCycle? maintenance;
+    private RetiringSession? retirement;
     private readonly Stopwatch rxSw = new(), recoverySw = new();
     private SerialSignalState? lastSignalState;
     private SerialProtocolSettings protocolSettings = SerialProtocolSettings.None();
@@ -191,6 +193,26 @@ public sealed class SerialChannel : IDisposable
             try { Signal.Set(); } catch (ObjectDisposedException) { }
         }
         public void Dispose() { Signal.Dispose(); StopSignal.Dispose(); }
+    }
+
+    // Each maintenance worker owns its signal and stop flag. A late exit cannot stop or wake its successor.
+    private sealed class MaintenanceCycle : IDisposable
+    {
+        private volatile bool active = true;
+        public bool Active => active;
+        public AutoResetEvent Signal { get; } = new(false);
+        public void Wake() { try { Signal.Set(); } catch (ObjectDisposedException) { } }
+        public void Stop() { active = false; Wake(); }
+        public void Dispose() { active = false; Signal.Dispose(); }
+    }
+
+    // One retirement coordinator owns the detached resources. Other teardown callers observe its result.
+    private sealed class RetiringSession(TransportSession transport, TxSession? transmit, SerialMessagePipeline? receive)
+    {
+        public TransportSession Transport { get; } = transport;
+        public TxSession? Transmit { get; } = transmit;
+        public SerialMessagePipeline? Receive { get; } = receive;
+        public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private sealed class AcquisitionAttempt(TransportSession transport, bool recovery)
@@ -283,7 +305,7 @@ public sealed class SerialChannel : IDisposable
     /// A failed initial acquisition leaves connection intent set and automatic recovery may continue. Calls made
     /// while already connecting or connected are rejected, reported through <see cref="Error"/>, and return false.
     /// Call <see cref="Disconnect"/> first to abandon an in-progress acquisition intentionally.
-    /// Returns false without starting a new attempt if outstanding abandoned work exhausts session capacity.
+    /// Returns false without starting a new attempt during retirement or if outstanding abandoned work exhausts session capacity.
     /// </remarks>
     public bool Connect()
     {
@@ -291,6 +313,11 @@ public sealed class SerialChannel : IDisposable
         lock (lifecycleLock)
         {
             ThrowIfDisposed();
+            if (retirement is not null)
+            {
+                ReportError("Connect requested while the channel is retiring its previous session.");
+                return false;
+            }
             if (ConnectionState == SerialConnectionState.Connecting || acquisitionAttempt is not null)
             {
                 ReportError("Connect requested while the channel is already connecting.");
@@ -369,9 +396,10 @@ public sealed class SerialChannel : IDisposable
     private void OnSessionQuarantined(TransportSession session, string reason)
     {
         // Wake maintenance before queuing the diagnostic. No consumer code runs on this path.
+        var cycle = maintenance;
         if (ReferenceEquals(port, session) && ConnectionRequested && !disposed &&
             ConnectionState == SerialConnectionState.Connected)
-            try { recoverySignal.Set(); } catch (ObjectDisposedException) { }
+            cycle?.Wake();
         var handlers = Error;
         if (handlers is not null)
         {
@@ -416,7 +444,6 @@ public sealed class SerialChannel : IDisposable
                 port = attempt.Transport;
                 pendingProtocolSettings = null;
                 CreateCommsSession();
-                active = true;
                 var session = txSession!;
                 session.Thread = StartThread(() => Transmit(session), "transmit");
                 ConnectionState = SerialConnectionState.Connected;
@@ -457,7 +484,7 @@ public sealed class SerialChannel : IDisposable
         {
             transport.DataReceived -= RxDetected;
             transport.PinChanged -= PinChanged;
-            transport.Shutdown(TimeSpan.FromSeconds(5), ReportError);
+            transport.Shutdown(TransportShutdownTimeout, ReportError);
         }
         finally { transport.FinishRetirement(); }
     }
@@ -473,34 +500,42 @@ public sealed class SerialChannel : IDisposable
     }
 
     /// <summary>Clears connection intent, abandons any acquisition, stops recovery, and releases the current transport.</summary>
-    /// <remarks>Repeated calls and calls after disposal are harmless. A stuck old transmit worker is isolated rather than allowed to retain the new session.</remarks>
+    /// <remarks>Repeated calls and calls after disposal are harmless. Concurrent teardown callers share the current retirement; new connection attempts are rejected until it finishes or is abandoned.</remarks>
     /// <returns>False only when teardown encountered an error or a worker could not be joined within the bounded teardown interval.</returns>
-    public bool Disconnect()
+    public bool Disconnect() => EndConnection(disposing: false);
+
+    private bool EndConnection(bool disposing)
     {
-        Thread? maintenance;
+        RetiringSession? retiring;
+        var ownsRetirement = false;
         lock (lifecycleLock)
         {
-            if (disposed) return true;
+            if (disposed && retirement is null) return true;
+            if (disposing) disposed = true; // Reject new work as soon as permanent disposal is requested.
             ConnectionRequested = false;
             AbandonAcquisition();
-            maintenance = StopConnectionMaintenance();
-        }
-        JoinWorker(maintenance);
+            StopConnectionMaintenance();
 
-        lock (lifecycleLock)
-        {
-            if (disposed) return true;
-            if (ConnectionState == SerialConnectionState.Disconnected && port is null && !WorkersAlive) return true;
-            var wasConnected = ConnectionState == SerialConnectionState.Connected;
-            ConnectionState = SerialConnectionState.Disconnecting;
-            ReportTrace("disconnecting...");
-            if (wasConnected) Dispatch(Disconnecting, nameof(Disconnecting));
-            var success = StopWorkersAndReleaseTransport();
-            lastSignalState = null;
-            ConnectionState = SerialConnectionState.Disconnected;
-            ReportTrace("disconnected.");
-            return success;
+            retiring = retirement;
+            if (retiring is null)
+            {
+                if (port is null)
+                {
+                    if (!disposed && ConnectionState == SerialConnectionState.Disconnected) return true;
+                    if (!disposed) ReportTrace("disconnecting...");
+                    FinishConnectionState();
+                    return true;
+                }
+                ReportTrace("disconnecting...");
+                retiring = DetachSession();
+                ownsRetirement = true;
+            }
         }
+
+        // Do not wait for maintenance to exit or hold lifecycleLock across transport release.
+        // A concurrent teardown joins the same retirement result, not a second shutdown.
+        if (ownsRetirement) ReleaseRetirement(retiring);
+        return WaitForRetirement(retiring);
     }
 
     /// <summary>Waits for transmit work in the current session to become idle, stop, or be quarantined.</summary>
@@ -520,19 +555,26 @@ public sealed class SerialChannel : IDisposable
 
     private void StartConnectionMaintenance()
     {
-        if (recoveryThread?.IsAlive == true) { recoverySignal.Set(); return; }
-        recoveryActive = true;
-        recoveryThread = StartThread(MaintainConnection, "connection_maintenance");
+        if (maintenance is { Active: true } current) { current.Wake(); return; }
+        var cycle = new MaintenanceCycle();
+        maintenance = cycle;
+        try { _ = StartThread(() => MaintainConnection(cycle), "connection_maintenance"); }
+        catch
+        {
+            maintenance = null;
+            cycle.Dispose();
+            throw;
+        }
     }
-    private Thread? StopConnectionMaintenance()
+
+    private void StopConnectionMaintenance()
     {
-        recoveryActive = false;
         capacityExhausted = false;
-        recoverySignal.Set();
-        var thread = recoveryThread;
-        recoveryThread = null;
-        return thread;
+        var cycle = maintenance;
+        maintenance = null;
+        cycle?.Stop();
     }
+
     private void BeginRecoveryPeriod()
     {
         RecoveryAttempts = 0;
@@ -542,23 +584,23 @@ public sealed class SerialChannel : IDisposable
         repeatedRecoveryFailures = 0;
     }
 
-    private void MaintainConnection()
+    private void MaintainConnection(MaintenanceCycle cycle)
     {
         ReportTrace("starting connection maintenance thread.", TraceFlags.Detail);
         try
         {
-            while (recoveryActive)
+            while (cycle.Active)
             {
                 var delay = ConnectionState == SerialConnectionState.Unavailable ? RecoveryPolicy.RetryInterval : AvailabilityPollInterval;
-                if (delay <= TimeSpan.Zero) { ReportError("recovery stopped: RetryInterval must be greater than zero."); recoveryActive = false; break; }
-                recoverySignal.WaitOne(delay);
-                if (!recoveryActive) break;
+                if (delay <= TimeSpan.Zero) { if (cycle.Active) ReportError("recovery stopped: RetryInterval must be greater than zero."); cycle.Stop(); break; }
+                cycle.Signal.WaitOne(delay);
+                if (!cycle.Active) break;
 
                 AcquisitionAttempt? attempt = null;
                 TransportSession? observed = null;
                 lock (lifecycleLock)
                 {
-                    if (disposed || !ConnectionRequested) break;
+                    if (!ReferenceEquals(maintenance, cycle) || !cycle.Active || disposed || !ConnectionRequested) break;
                     retiredSessions.RemoveWhere(s => s.RetirementComplete);
                     if (ConnectionState == SerialConnectionState.Connected)
                         observed = port;
@@ -571,32 +613,37 @@ public sealed class SerialChannel : IDisposable
                             if (!policy.AllowsAttempt(RecoveryAttempts, recoverySw.Elapsed))
                             {
                                 ReportTrace($"automatic recovery stopped after {RecoveryAttempts} attempt{(RecoveryAttempts == 1 ? "" : "s")} and {recoverySw.Elapsed.TotalSeconds:0.0} s; connection remains requested and unavailable.");
-                                recoveryActive = false;
+                                cycle.Stop();
                                 break;
                             }
                         }
-                        catch (Exception e) { ReportError($"recovery policy invalid: {e.Message}"); recoveryActive = false; break; }
+                        catch (Exception e) { ReportError($"recovery policy invalid: {e.Message}"); cycle.Stop(); break; }
                         attempt = StartAcquisition(true);
                     }
                 }
-                if (observed is not null) CheckConnection(observed);
+                if (observed is not null && cycle.Active) CheckConnection(cycle, observed);
                 attempt?.Completion.Wait();
             }
         }
-        catch (ObjectDisposedException) when (disposed) { }
-        catch (Exception e) { ReportError($"connection maintenance exception: {e}"); }
-        finally { ReportTrace("ending connection maintenance thread.", TraceFlags.Detail); }
+        catch (Exception e) { if (cycle.Active) ReportError($"connection maintenance exception: {e}"); }
+        finally
+        {
+            cycle.Dispose();
+            ReportTrace("ending connection maintenance thread.", TraceFlags.Detail);
+        }
     }
 
-    private void CheckConnection(TransportSession observed)
+    private void CheckConnection(MaintenanceCycle cycle, TransportSession observed)
     {
         // Never hold the lifecycle lock across an external status query. Revalidate identity
         // before applying the observation; a disconnect/replacement may have won the race.
         var unavailable = observed.IsQuarantined;
+        var status = TransportSession.OperationResult.Succeeded;
+        SerialPinChange changes = 0;
         SerialSignalState? signals = null;
         if (!unavailable)
         {
-            var status = observed.GetAvailability(out var available);
+            status = observed.GetAvailability(out var available);
             if (status == TransportSession.OperationResult.Succeeded)
             {
                 unavailable = !available;
@@ -608,10 +655,9 @@ public sealed class SerialChannel : IDisposable
                         unavailable = !open;
                         if (open)
                         {
-                            var changes = observed.TakePinChanges();
+                            changes = observed.TakePinChanges();
                             if (changes != 0)
                             {
-                                ReportTrace($"pin changed: {changes}", TraceFlags.Detail | TraceFlags.Noisy);
                                 if (TryReadSignals(observed, (changes & SerialPinChange.Ring) != 0, out var state))
                                     signals = state;
                             }
@@ -619,28 +665,24 @@ public sealed class SerialChannel : IDisposable
                     }
                 }
             }
-            if (status == TransportSession.OperationResult.Failed && ReferenceEquals(port, observed))
-                ReportError($"transport status query {status}: {observed.LastFailure?.Message}");
             unavailable |= observed.IsQuarantined;
         }
 
+        RetiringSession? retiring = null;
         lock (lifecycleLock)
         {
-            if (disposed || !ConnectionRequested || !ReferenceEquals(port, observed) ||
-                ConnectionState != SerialConnectionState.Connected) return;
-            if (unavailable || observed.IsQuarantined) HandleTransportUnavailable();
+            if (!ReferenceEquals(maintenance, cycle) || !cycle.Active || disposed || !ConnectionRequested ||
+                !ReferenceEquals(port, observed) || ConnectionState != SerialConnectionState.Connected) return;
+            if (status == TransportSession.OperationResult.Failed) ReportError($"transport status query {status}: {observed.LastFailure?.Message}");
+            if (changes != 0) ReportTrace($"pin changed: {changes}", TraceFlags.Detail | TraceFlags.Noisy);
+            if (unavailable || observed.IsQuarantined)
+            {
+                ReportTrace("transport unavailable; preserving connection request and releasing transport.");
+                retiring = DetachSession();
+            }
             else if (signals is { } state) PublishSignalState(state);
         }
-    }
-
-    private void HandleTransportUnavailable()
-    {
-        ReportTrace("transport unavailable; preserving connection request and releasing transport.");
-        StopWorkersAndReleaseTransport();
-        lastSignalState = null;
-        ConnectionState = SerialConnectionState.Unavailable;
-        BeginRecoveryPeriod();
-        Dispatch(Disconnecting, nameof(Disconnecting));
+        if (retiring is not null) ReleaseRetirement(retiring);
     }
 
     private void RecordRecoveryFailure(Exception e)
@@ -680,57 +722,114 @@ public sealed class SerialChannel : IDisposable
         thread.Start(); return thread;
     }
 
-    private bool StopWorkersAndReleaseTransport()
+    // Called only under lifecycleLock, while owning a published session. Detach all channel references
+    // before waiting for any old worker or transport. Connect rejects until this retirement completes.
+    private RetiringSession DetachSession()
     {
-        active = false;
-        var session = txSession;
-        txSession = null;
-        session?.Stop();
-
-        var pipeline = receivePipeline;
-        receivePipeline = null;
-        pipeline?.RequestStop();
-
-        var p = port;
+        var retiring = new RetiringSession(port!, txSession, receivePipeline);
+        retirement = retiring;
+        ConnectionState = SerialConnectionState.Disconnecting;
         port = null;
-        var success = true;
-        if (p is not null)
-        {
-            try { p.DataReceived -= RxDetected; }
-            catch (Exception e) { success = false; ReportError($"DataReceived unsubscribe exception: {e}"); }
-            try { p.PinChanged -= PinChanged; }
-            catch (Exception e) { success = false; ReportError($"PinChanged unsubscribe exception: {e}"); }
-            TrackRetired(p);
-            try
-            {
-                if (p.Shutdown(TimeSpan.FromSeconds(5), ReportError) != TransportSession.OperationResult.Succeeded)
-                    success = false;
-            }
-            finally { p.FinishRetirement(); }
-        }
-
-        if (pipeline is not null && !pipeline.WaitForReceiveExit(WorkerJoinTimeout))
-        {
-            success = false;
-            ReportError($"receive worker did not stop within {WorkerJoinTimeout.TotalMilliseconds:0} ms; abandoning isolated old pipeline.");
-        }
-
-        if (session is not null)
-        {
-            var joined = JoinWorker(session.Thread, WorkerJoinTimeout);
-            if (!joined)
-            {
-                success = false;
-                ReportError($"transmit worker did not stop within {WorkerJoinTimeout.TotalMilliseconds:0} ms; abandoning isolated old session.");
-            }
-        }
+        txSession = null;
+        receivePipeline = null;
+        retiring.Transmit?.Stop();
+        retiring.Transport.StopAdmission();
+        lastSignalState = null;
         lock (protocolLock) pendingProtocolSettings = null;
-        return success;
+        TrackRetired(retiring.Transport);
+        Dispatch(Disconnecting, nameof(Disconnecting));
+        return retiring;
     }
 
-    private static void JoinWorker(Thread? thread) { if (thread is not null && thread != Thread.CurrentThread && thread.IsAlive) thread.Join(); }
-    private static bool JoinWorker(Thread? thread, TimeSpan timeout) => thread is null || thread == Thread.CurrentThread || !thread.IsAlive || thread.Join(timeout);
-    private bool WorkersAlive => txSession?.Thread?.IsAlive == true || receivePipeline is not null;
+    // Only the caller that detached the session performs orderly release.
+    private void ReleaseRetirement(RetiringSession retiring)
+    {
+        var p = retiring.Transport;
+        var success = true;
+        void WorkerTimeout(string message)
+        {
+            success = false;
+            if (p.IsQuarantined) ReportError(message);
+            else p.Quarantine(message);
+        }
+
+        try
+        {
+            retiring.Receive?.RequestStop();
+            p.DataReceived -= RxDetected;
+            p.PinChanged -= PinChanged;
+            if (p.Shutdown(TransportShutdownTimeout, ReportError) != TransportSession.OperationResult.Succeeded)
+                success = false;
+
+            if (retiring.Receive is { } pipeline && !pipeline.WaitForReceiveExit(WorkerJoinTimeout))
+            {
+                WorkerTimeout($"receive worker did not stop within {WorkerJoinTimeout.TotalMilliseconds:0} ms; abandoning isolated old pipeline.");
+            }
+            if (retiring.Transmit is { } session && !JoinWorker(session.Thread, WorkerJoinTimeout))
+            {
+                WorkerTimeout($"transmit worker did not stop within {WorkerJoinTimeout.TotalMilliseconds:0} ms; abandoning isolated old session.");
+            }
+        }
+        catch (Exception e)
+        {
+            success = false;
+            p.Quarantine("unexpected retirement coordinator failure; transport release is unconfirmed.");
+            ReportError($"retirement exception: {e}");
+        }
+        finally
+        {
+            p.FinishRetirement();
+            CompleteRetirement(retiring, success);
+        }
+    }
+
+    private bool WaitForRetirement(RetiringSession retiring)
+    {
+        var completion = retiring.Completion.Task;
+        if (completion.Wait(RetirementWaitTimeout)) return completion.Result;
+        // The coordinator should already have returned from the guarded shutdown and worker joins.
+        // Isolate it rather than letting a second teardown caller wait indefinitely.
+        var reason = $"session retirement did not complete within {RetirementWaitTimeout.TotalSeconds:0} s.";
+        if (retiring.Transport.IsQuarantined) ReportError(reason);
+        else retiring.Transport.Quarantine(reason);
+        CompleteRetirement(retiring, false);
+        return false;
+    }
+
+    private void CompleteRetirement(RetiringSession retiring, bool success)
+    {
+        lock (lifecycleLock)
+        {
+            if (!ReferenceEquals(retirement, retiring)) return;
+            retirement = null;
+            FinishConnectionState();
+            retiring.Completion.TrySetResult(success);
+        }
+    }
+
+    // Called only under lifecycleLock. Connection intent can change while an old session is retiring.
+    private void FinishConnectionState()
+    {
+        if (disposed)
+        {
+            ConnectionState = SerialConnectionState.Disposed;
+            retiredSessions.Clear(); // No further acquisition is possible.
+            notifications.Writer.TryComplete();
+        }
+        else if (ConnectionRequested)
+        {
+            BeginRecoveryPeriod();
+            ConnectionState = SerialConnectionState.Unavailable;
+        }
+        else
+        {
+            ConnectionState = SerialConnectionState.Disconnected;
+            ReportTrace("disconnected.");
+        }
+    }
+
+    private static bool JoinWorker(Thread? thread, TimeSpan timeout) =>
+        thread is null || thread == Thread.CurrentThread || !thread.IsAlive || thread.Join(timeout);
 
     private void Transmit(TxSession session)
     {
@@ -878,16 +977,20 @@ public sealed class SerialChannel : IDisposable
 
     private void RxDetected(object sender, SerialDataReceivedEventArgs e)
     {
-        if (!ReferenceEquals(sender, port)) return;
+        var current = port;
+        if (current is null || !ReferenceEquals(sender, current)) return;
+        var pipeline = receivePipeline;
+        if (pipeline is null || !ReferenceEquals(port, current) || current.IsQuarantined) return;
         Telemetry.RecordReceiveNotification();
-        try { receivePipeline?.SignalDataAvailable(); } catch (ObjectDisposedException) when (!active) { }
+        try { pipeline.SignalDataAvailable(); } catch (ObjectDisposedException) { /* Captured old pipeline retired. */ }
     }
     private void PinChanged(object sender, SerialPinChangedEventArgs e)
     {
+        var cycle = maintenance;
         if (!ReferenceEquals(sender, port)) return;
         // The session records the notification; native callback threads must not wait for
         // a lane which could itself be blocked inside a driver callback.
-        try { recoverySignal.Set(); } catch (ObjectDisposedException) { }
+        cycle?.Wake();
     }
 
     private static bool TryReadSignals(TransportSession p, bool ring, out SerialSignalState state)
@@ -974,30 +1077,7 @@ public sealed class SerialChannel : IDisposable
     /// diagnostic notifications may still be delivered after disposal; no new ones are admitted.
     /// Disposal does not wait indefinitely for an uninterruptible old transmit worker; session isolation prevents
     /// abandoned work from contaminating a later transport session.
-    /// Operations that require a live channel throw <see cref="ObjectDisposedException"/> after disposal.
+    /// Operations that require a live channel throw <see cref="ObjectDisposedException"/> once disposal is requested.
     /// </remarks>
-    public void Dispose()
-    {
-        Thread? maintenance;
-        lock (lifecycleLock)
-        {
-            if (disposed) return;
-            ConnectionRequested = false;
-            AbandonAcquisition();
-            maintenance = StopConnectionMaintenance();
-        }
-        JoinWorker(maintenance);
-
-        lock (lifecycleLock)
-        {
-            if (disposed) return;
-            if (ConnectionState == SerialConnectionState.Connected) Dispatch(Disconnecting, nameof(Disconnecting));
-            ConnectionState = SerialConnectionState.Disconnecting;
-            StopWorkersAndReleaseTransport(); lastSignalState = null; disposed = true;
-            ConnectionState = SerialConnectionState.Disposed;
-            retiredSessions.Clear(); // No further acquisition is possible on this channel.
-            recoverySignal.Dispose();
-            notifications.Writer.TryComplete();
-        }
-    }
+    public void Dispose() => EndConnection(disposing: true);
 }

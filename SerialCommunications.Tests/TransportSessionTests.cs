@@ -265,6 +265,25 @@ public sealed class TransportSessionTests
     }
 
 
+    [Fact]
+    public void Stop_admission_rejects_mediation_but_permits_orderly_shutdown()
+    {
+        var transport = new FakeSerialTransport();
+        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
+
+        session.StopAdmission();
+        Assert.Equal(TransportSession.OperationResult.Rejected, session.GetAvailability(out _));
+        Assert.Equal(TransportSession.OperationResult.Rejected, session.WriteBytes(new byte[] { 0x41 }, 0, 1));
+        Assert.False(session.IsQuarantined);
+        Assert.Equal(0, transport.WriteCalls);
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
+        session.FinishRetirement();
+        Assert.True(session.RetirementComplete);
+        Assert.Equal(1, transport.CloseCalls);
+        Assert.Equal(1, transport.DisposeCalls);
+    }
+
     private static TransportSession CreateMediationSession(FakeSerialTransport transport, TimeSpan deadline) =>
         new(new SingleTransportFactory(transport), new SerialPortSettings("TEST"),
             mediationTimeouts: new TransportSession.MediationTimeouts(deadline, deadline, deadline, deadline + deadline));

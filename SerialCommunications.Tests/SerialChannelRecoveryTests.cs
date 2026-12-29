@@ -54,6 +54,40 @@ public sealed class SerialChannelRecoveryTests
     }
 
     [Fact]
+    public async Task Dispose_during_automatic_retirement_prevents_reacquisition()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var original = factory.Enqueue();
+        var replacement = factory.Enqueue();
+        using var gate = new ManualResetEventSlim(false);
+        original.CloseGate = gate;
+        using var device = new SerialChannel(Settings(), factory) { RecoveryPolicy = FastRecovery() };
+        Assert.True(device.Connect());
+        original.IsAvailable = false;
+
+        Task? dispose = null;
+        try
+        {
+            Assert.True(original.CloseEntered.Wait(TimeSpan.FromSeconds(3)));
+            Assert.Equal(SerialConnectionState.Disconnecting, device.ConnectionState);
+            Assert.True(device.ConnectionRequested);
+            dispose = Task.Run(device.Dispose);
+            Assert.True(SpinWait.SpinUntil(() => !device.ConnectionRequested, TimeSpan.FromSeconds(2)));
+            await Task.Run(() => Assert.Throws<ObjectDisposedException>(() => device.Connect())).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Single(factory.Created);
+            Assert.False(dispose.IsCompleted);
+        }
+        finally { gate.Set(); }
+
+        await dispose!.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(SerialConnectionState.Disposed, device.ConnectionState);
+        Assert.False(device.RecoveryActive);
+        Assert.Equal(1, original.CloseCalls);
+        Assert.Equal(1, original.DisposeCalls);
+        Assert.False(replacement.OpenEntered.IsSet);
+    }
+
+    [Fact]
     public async Task Disconnect_wins_cleanly_when_recovery_success_is_already_in_flight()
     {
         var factory = new FakeSerialTransportFactory(); var failed = factory.Enqueue(); failed.OpenException = new IOException("missing"); var replacement = factory.Enqueue();

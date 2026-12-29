@@ -44,7 +44,7 @@ internal sealed class TransportSession
     private int quarantined;
     private int inFlight;
     private bool acquisitionStarted;
-    private int acquisitionAbandoned;
+    private int admissionStopped;
     private bool retirementFinished;
     private bool dataSubscribed;
     private bool pinSubscribed;
@@ -101,7 +101,7 @@ internal sealed class TransportSession
 
     private OperationResult MediationStatus =>
         IsQuarantined ? OperationResult.Quarantined :
-        CurrentPhase == Phase.Mediation && Volatile.Read(ref acquisitionAbandoned) == 0
+        CurrentPhase == Phase.Mediation && Volatile.Read(ref admissionStopped) == 0
             ? OperationResult.Succeeded : OperationResult.Rejected;
 
     private enum Lane { Receive, Transmit, Control }
@@ -386,18 +386,21 @@ internal sealed class TransportSession
 
     private OperationResult AcquisitionStatus =>
         IsQuarantined ? OperationResult.Quarantined :
-        CurrentPhase == Phase.Acquisition && Volatile.Read(ref acquisitionAbandoned) == 0
+        CurrentPhase == Phase.Acquisition && Volatile.Read(ref admissionStopped) == 0
             ? OperationResult.Succeeded : OperationResult.Rejected;
 
-    /// <summary>Stops further acquisition stages, without quarantining an outstanding operation.</summary>
-    public void AbandonAcquisition()
+    /// <summary>Stops new acquisition or mediation admissions, without quarantining an outstanding operation.</summary>
+    /// <remarks>Orderly shutdown remains permitted. The shutdown coordinator separately owns the release budget.</remarks>
+    public void StopAdmission()
     {
         lock (gate)
         {
-            Volatile.Write(ref acquisitionAbandoned, 1);
+            Volatile.Write(ref admissionStopped, 1);
             mediationStopped.Set();
         }
     }
+
+    public void AbandonAcquisition() => StopAdmission();
 
     // The calling coordinator waits, but the executing worker alone releases its admission.
     // If the worker has not been admitted when quarantine/abandonment occurs, it skips the call.

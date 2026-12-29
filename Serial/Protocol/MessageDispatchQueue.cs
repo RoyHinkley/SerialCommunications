@@ -162,7 +162,7 @@ internal sealed class MessageDispatchQueue : IDisposable
         // Do not wait for a decoder lock held by a retiring receive worker.
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         active = false;
-        while (queue.TryDequeue(out _)) { }
+        queue.Clear(); // Drop the backlog without a per-message drain on the retirement path.
         try { signal.Set(); }
         catch (ObjectDisposedException) { }
         // Deliberately do not join. A consumer is application code and may block indefinitely;
