@@ -46,6 +46,7 @@ channel.DataReceived += data =>
 };
 
 channel.Trace += (message, _) => Console.WriteLine(message);
+channel.Error += Console.Error.WriteLine;
 
 if (channel.Connect() && !channel.Command(new byte[] { 0x52, 0x0D }))
     Console.Error.WriteLine("Command was not queued; decide how to proceed.");
@@ -95,7 +96,7 @@ Neither queue has a fixed capacity: communications workers do not wait for slow 
 
 ## Diagnostics and telemetry
 
-`Trace` is the primary human-readable diagnostic stream. Command admission (detail), rejection with reason, completed writes, failures, and session abandonment are recorded there. Abandonment reports the number of discarded queued commands and whether an in-progress command had authorized a write; it does not enumerate the discarded payloads. All messages reported through `Error`, including quarantine diagnostics, also appear in `Trace` with ordinary flags. Consumers subscribing to both should log the trace stream once and use `Error` for separate error handling or notification. Use `CommandAsync()` when a program needs a correlated result rather than parsing diagnostics.
+`Trace` and `Error` are complementary diagnostic events. Subscribe to both for the complete diagnostic record; error messages (including quarantine diagnostics) are reported through `Error` and are not duplicated in `Trace`. `Trace` records command admission, rejection with reason, authorized write attempts, successful transmission and session abandonment. Write-attempt details include the exact framed wire bytes (or one byte when byte-paced) and elapsed time since the previous returned write attempt or transmit-worker start; they are recorded before requesting the transport write and do not establish that a native call was entered. Abandonment reports the number of discarded queued commands and whether an in-progress command had authorized a write; it does not enumerate the discarded payloads. Use `CommandAsync()` when a program needs a correlated result rather than parsing diagnostics.
 
 Trace events may carry `TraceFlags.Detail`, `TraceFlags.Noisy`, both, or neither. These are independent classifications so the consuming application can choose its own display, logging, and filtering policy.
 

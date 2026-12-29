@@ -23,17 +23,19 @@ public sealed class TransmissionOutcomeTests
     }
 
     [Fact]
-    public async Task Trace_alone_reports_rejection_admission_and_failed_transmission()
+    public async Task Trace_and_error_report_complementary_diagnostics()
     {
         var factory = new FakeSerialTransportFactory();
         var transport = factory.Enqueue();
         transport.BeforeMediationOperation = name =>
         {
-            if (name == "write") throw new IOException("trace-only write failure");
+            if (name == "write") throw new IOException("diagnostic write failure");
         };
         using var channel = new SerialChannel(new SerialPortSettings("TEST"), factory);
         var traces = new ConcurrentQueue<(string Message, TraceFlags Flags)>();
         channel.Trace += (message, flags) => traces.Enqueue((message, flags));
+        var errors = new ConcurrentQueue<string>();
+        channel.Error += errors.Enqueue;
 
         Assert.False(channel.Command(new byte[] { 0x41 }));
         Assert.True(channel.Connect());
@@ -41,16 +43,21 @@ public sealed class TransmissionOutcomeTests
         Assert.True(channel.Command(new byte[] { 0x42 }));
         await Task.Run(channel.WaitForIdle).WaitAsync(TimeSpan.FromSeconds(2));
 
-        Assert.True(SpinWait.SpinUntil(() => traces.Any(entry =>
-            entry.Message.Contains("trace-only write failure", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => !errors.IsEmpty, TimeSpan.FromSeconds(2)));
         Assert.Contains(traces, entry => entry.Flags == TraceFlags.None &&
             entry.Message.Contains("rejected (not queued): no ready transmit session", StringComparison.Ordinal));
         Assert.Contains(traces, entry => entry.Flags == TraceFlags.None &&
             entry.Message.Contains("rejected (not queued): empty payload", StringComparison.Ordinal));
         Assert.Contains(traces, entry => entry.Flags == TraceFlags.Detail &&
             entry.Message.Contains("received Command \"B\": accepted into transmit queue.", StringComparison.Ordinal));
-        Assert.Contains(traces, entry => entry.Flags == TraceFlags.None &&
-            entry.Message.Contains("ERROR: transmit exception", StringComparison.Ordinal));
+        Assert.Contains(traces, entry => entry.Flags == TraceFlags.Detail &&
+            entry.Message.Contains("Transmit frame attempt (", StringComparison.Ordinal) &&
+            entry.Message.EndsWith("ms since last): 42", StringComparison.Ordinal));
+        var error = Assert.Single(errors);
+        Assert.Contains("ERROR: transmit exception", error);
+        Assert.Contains("diagnostic write failure", error);
+        Assert.DoesNotContain(traces, entry => entry.Message == error);
+        Assert.DoesNotContain(traces, entry => entry.Message.Contains("diagnostic write failure", StringComparison.Ordinal));
         Assert.Equal(1, transport.WriteCalls);
         Assert.Equal(0, channel.Telemetry.MessagesTransmitted);
     }

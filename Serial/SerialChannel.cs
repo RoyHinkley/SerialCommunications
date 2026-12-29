@@ -82,11 +82,11 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Reports a snapshot of changed modem/control signal state; rapidly repeated pin notifications may coalesce before sampling.</summary>
     public event Action<SerialSignalState>? SignalsChanged;
 
-    /// <summary>Human-readable operational and diagnostic trace stream, including all reported channel errors.</summary>
+    /// <summary>Human-readable operational and diagnostic trace stream, separate from <see cref="Error"/>.</summary>
     public event Action<string, TraceFlags>? Trace;
 
     /// <summary>Separate notification of communications-layer errors and rejected operations reported as errors.</summary>
-    /// <remarks>These same error messages also appear in <see cref="Trace"/>; log only once if subscribing to both.</remarks>
+    /// <remarks>Error messages are not duplicated in <see cref="Trace"/>. Subscribe to both for the complete diagnostic record.</remarks>
     public event Action<string>? Error;
 
     /// <summary>Elapsed milliseconds since the current transmit session's last returned write attempt or session start.</summary>
@@ -1101,8 +1101,7 @@ public sealed class SerialChannel : IDisposable
         for (var offset = 0; offset < wire.Length; offset++)
         {
             if (!WaitForTransmitPacing(session, byteInterval, pacingWaits)) return false;
-            ReportTrace($"Transmit byte attempt ({session.Stopwatch.Elapsed.TotalMilliseconds:0} ms since last): {wire[offset]:X2}", TraceFlags.Detail);
-            if (!WriteOnce(session, wire, offset, 1)) return false;
+            if (!WriteOnce(session, wire, offset, 1, bytePaced: true)) return false;
         }
         return true;
     }
@@ -1114,9 +1113,19 @@ public sealed class SerialChannel : IDisposable
         return CanTransmit(session);
     }
 
-    private static bool WriteOnce(TxSession session, byte[] wire, int offset, int count)
+    private bool WriteOnce(TxSession session, byte[] wire, int offset, int count, bool bytePaced = false)
     {
         if (!session.TryBeginWrite()) return false;
+        // Record authorized attempts, not confirmed native invocations. This evidence is retained
+        // even if the write subsequently fails or exceeds its quarantine deadline.
+        if (Trace is not null)
+        {
+            var elapsed = session.Stopwatch.Elapsed.TotalMilliseconds;
+            var attempt = bytePaced
+                ? $"Transmit byte attempt ({elapsed:0} ms since last): {wire[offset]:X2}"
+                : $"Transmit frame attempt ({elapsed:0} ms since last): {BinaryDataFormatter.ToHexBytes(wire.AsSpan(offset, count))}";
+            ReportTrace(attempt, TraceFlags.Detail, session.Transport.EndpointName);
+        }
         var status = session.Transport.WriteBytes(wire, offset, count, out var failure);
         // A failed operation may have transmitted bytes. Apply the configured pacing to the
         // next command from the return of this attempt, just as after a successful write.
@@ -1281,12 +1290,10 @@ public sealed class SerialChannel : IDisposable
     private void ReportTrace(string message, TraceFlags flags = TraceFlags.None) =>
         ReportTrace(message, flags, PortSettings.PortName);
 
-    private void ReportTrace(string message, TraceFlags flags, string endpointName) =>
-        QueueTrace($"SerialChannel @{endpointName} {message}", flags);
-
-    private void QueueTrace(string entry, TraceFlags flags)
+    private void ReportTrace(string message, TraceFlags flags, string endpointName)
     {
         var handlers = Trace; if (handlers is null) return;
+        var entry = $"SerialChannel @{endpointName} {message}";
         QueueNotification(() =>
         {
             foreach (Action<string, TraceFlags> handler in handlers.GetInvocationList()) try { handler(entry, flags); } catch { }
@@ -1297,10 +1304,9 @@ public sealed class SerialChannel : IDisposable
 
     private void ReportError(string message, string endpointName)
     {
+        var handlers = Error; if (handlers is null) return;
         var entry = $"SerialChannel @{endpointName} ERROR: {message}";
-        QueueTrace(entry, TraceFlags.None);
-        var handlers = Error;
-        if (handlers is not null) QueueError(handlers, entry);
+        QueueError(handlers, entry);
     }
 
     private void QueueError(Action<string> handlers, string entry)

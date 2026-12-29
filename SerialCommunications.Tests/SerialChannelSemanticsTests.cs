@@ -210,6 +210,8 @@ public sealed class SerialChannelSemanticsTests
         Assert.True(SpinWait.SpinUntil(() => channel.Telemetry.MessagesTransmitted == 1, TimeSpan.FromSeconds(2)));
         Assert.Equal(expected, transport.Writes.Single());
         Assert.True(SpinWait.SpinUntil(() => traces.Any(entry => entry.Contains($"Transmit: {BinaryDataFormatter.ToHexBytes(expected)}", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
+        Assert.Contains(traces, entry => entry.Contains("Transmit frame attempt (", StringComparison.Ordinal) &&
+            entry.EndsWith($"ms since last): {BinaryDataFormatter.ToHexBytes(expected)}", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -290,7 +292,7 @@ public sealed class SerialChannelSemanticsTests
         Assert.All(errors, error =>
         {
             Assert.Contains("write failed", error);
-            Assert.Contains(error, traces);
+            Assert.DoesNotContain(error, traces);
         });
         Assert.DoesNotContain(traces, entry => entry.Contains("Transmit: ", StringComparison.Ordinal));
 
@@ -337,6 +339,14 @@ public sealed class SerialChannelSemanticsTests
         {
             var failed = channel.CommandAsync(new byte[] { 0x41, 0x42, 0x43 });
             await failingWriteEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            // The failed attempt's diagnostic must already be available while the write is outstanding.
+            var attemptKind = bytePaced ? "Transmit byte attempt (" : "Transmit frame attempt (";
+            var attemptedBytes = bytePaced ? "42" : "41 42 43";
+            Assert.True(SpinWait.SpinUntil(() => traces.Any(entry =>
+                entry.Contains(attemptKind, StringComparison.Ordinal) &&
+                entry.EndsWith($"ms since last): {attemptedBytes}", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
+            Assert.Empty(errors);
+            Assert.DoesNotContain(traces, entry => entry.Contains("Transmit: ", StringComparison.Ordinal));
             var following = channel.CommandAsync(new byte[] { 0x51, 0x52 });
             Assert.True(channel.HaveWork);
 
