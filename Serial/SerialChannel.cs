@@ -111,28 +111,24 @@ public sealed class SerialChannel : IDisposable
 
     /// <summary>Whether the channel currently owns a usable session according to the latest connection observations.</summary>
     /// <remarks>Non-blocking managed observation; actual endpoint availability and open state are checked by maintenance.</remarks>
-    public bool Ready
-    {
-        get
-        {
-            var current = port;
-            return ConnectionState == SerialConnectionState.Connected &&
-                   current is not null && ReferenceEquals(current, port) &&
-                   current.CurrentPhase == TransportSession.Phase.Mediation && !current.IsQuarantined;
-        }
-    }
+    public bool Ready => port is { } current && IsReady(current);
 
-    /// <summary>Whether the current transmit session is writing or has queued commands.</summary>
+    private bool IsReady(TransportSession current) =>
+        ConnectionState == SerialConnectionState.Connected &&
+        current.CurrentPhase == TransportSession.Phase.Mediation && !current.IsQuarantined &&
+        ReferenceEquals(current, port);
+
+    /// <summary>Whether the active, non-quarantined transmit session has accepted commands not yet completed, including framing and pacing.</summary>
     public bool HaveWork => txSession?.HaveWork == true;
 
     /// <summary>Whether the channel is ready and has transmit work.</summary>
-    public bool Busy => Ready && HaveWork;
+    public bool Busy => txSession is { } session && session.HaveWork && IsReady(session.Transport);
 
     /// <summary>Whether the channel is not busy; this may be true while disconnected.</summary>
     public bool Idle => !Busy;
 
     /// <summary>Whether the channel is ready and has no transmit work.</summary>
-    public bool Free => Ready && !HaveWork;
+    public bool Free => txSession is { } session && !session.HaveWork && IsReady(session.Transport);
 
     /// <summary>Protocol snapshot currently used for new transmit frames and receive decoding.</summary>
     public SerialProtocolSettings ProtocolSettings => protocolSettings;
@@ -170,29 +166,114 @@ public sealed class SerialChannel : IDisposable
     private string? recoveryFailureSignature;
     private int repeatedRecoveryFailures;
 
-    private sealed class TxSession(TransportSession transport, SerialProtocolSettings protocolSettings) : IDisposable
+    internal sealed class TxSession(TransportSession transport, SerialProtocolSettings protocolSettings) : IDisposable
     {
+        private readonly object gate = new();
+        private Queue<byte[]>? queue = new();
         private int active = 1;
-        private int transmitting;
+        // Counts queued commands plus the one owned by the transmit worker. Dequeue does not change it.
+        private int outstanding;
+        private readonly ManualResetEvent idleSignal = new(true);
+        private int idleWaiters;
+        private bool workerExited;
         private SerialProtocolSettings protocolSettings = protocolSettings;
         public TransportSession Transport { get; } = transport;
         public SerialProtocolSettings ProtocolSettings => Volatile.Read(ref protocolSettings);
-        public ConcurrentQueue<byte[]> Queue { get; } = new();
         public AutoResetEvent Signal { get; } = new(false);
         public ManualResetEvent StopSignal { get; } = new(false);
         public Stopwatch Stopwatch { get; } = new();
         public Thread? Thread { get; set; }
         public bool Active => Volatile.Read(ref active) != 0;
-        public bool HaveWork => Volatile.Read(ref transmitting) != 0 || !Queue.IsEmpty;
+        public bool HaveWork => Active && !Transport.IsQuarantined && Volatile.Read(ref outstanding) != 0;
         public void SetProtocolSettings(SerialProtocolSettings value) => Volatile.Write(ref protocolSettings, value);
-        public void SetTransmitting(bool value) => Volatile.Write(ref transmitting, value ? 1 : 0);
+
+        public bool TryEnqueue(byte[] command)
+        {
+            lock (gate)
+            {
+                if (queue is null || Transport.IsQuarantined) return false;
+                queue.Enqueue(command);
+                idleSignal.Reset();
+                Volatile.Write(ref outstanding, outstanding + 1);
+                Signal.Set();
+                return true;
+            }
+        }
+
+        public byte[]? TakeNext()
+        {
+            lock (gate)
+                return queue is not null && !Transport.IsQuarantined && queue.TryDequeue(out var command)
+                    ? command : null;
+        }
+
+        public void CompleteCommand()
+        {
+            lock (gate)
+            {
+                if (queue is null) return; // Stop already abandoned the outstanding work.
+                Debug.Assert(outstanding > 0);
+                Volatile.Write(ref outstanding, outstanding - 1);
+                if (outstanding == 0) idleSignal.Set();
+            }
+        }
+
+        public void WaitForIdle()
+        {
+            lock (gate)
+            {
+                if (!HaveWork) return;
+                idleWaiters++;
+            }
+            try
+            {
+                WaitHandle[] waits = [Transport.QuarantineSignal, StopSignal, idleSignal];
+                while (HaveWork)
+                    if (WaitHandle.WaitAny(waits) != 2) return;
+            }
+            finally
+            {
+                lock (gate)
+                {
+                    idleWaiters--;
+                    DisposeIfFinished();
+                }
+            }
+        }
+
         public void Stop()
         {
-            Interlocked.Exchange(ref active, 0);
-            try { StopSignal.Set(); } catch (ObjectDisposedException) { }
-            try { Signal.Set(); } catch (ObjectDisposedException) { }
+            lock (gate)
+            {
+                if (!Active) return;
+                Volatile.Write(ref active, 0);
+                queue = null; // Abandon the old queue without walking its contents under a lifecycle lock.
+                Volatile.Write(ref outstanding, 0);
+                StopSignal.Set();
+                Signal.Set();
+            }
         }
-        public void Dispose() { Signal.Dispose(); StopSignal.Dispose(); }
+
+        // The worker and registered idle waiters share these handles. No new waiter or producer
+        // can enter after Stop, and the last participant releases the handles.
+        private void DisposeIfFinished()
+        {
+            if (!workerExited || idleWaiters != 0) return;
+            Signal.Dispose();
+            StopSignal.Dispose();
+            idleSignal.Dispose();
+        }
+
+        public void Dispose()
+        {
+            Stop();
+            lock (gate)
+            {
+                if (workerExited) return;
+                workerExited = true;
+                DisposeIfFinished();
+            }
+        }
     }
 
     // Each maintenance worker owns its signal and stop flag. A late exit cannot stop or wake its successor.
@@ -264,19 +345,17 @@ public sealed class SerialChannel : IDisposable
     public SerialChannel(string portName, int baudRate = 115200) : this(new SerialPortSettings(portName, baudRate)) { }
 
     /// <summary>Queues one payload P for transmission using the protocol snapshot active when the transmit worker accepts it.</summary>
-    /// <returns>False for an empty payload or when no active transmit session exists; otherwise whether the channel is currently ready.</returns>
+    /// <returns>True if this command was admitted to the captured, ready transmit session; false for an empty payload or if that session is unavailable or has stopped.</returns>
+    /// <remarks>Admission is not proof of delivery. Outstanding commands are abandoned on retirement, not carried over to a replacement session.</remarks>
     public bool Command(ReadOnlySpan<byte> command)
     {
         ThrowIfDisposed();
         if (command.IsEmpty) return false;
         var session = txSession;
-        if (session is null || !session.Active || session.Transport.IsQuarantined) return false;
+        if (session is null || !session.Active || !IsReady(session.Transport)) return false;
         var bytes = command.ToArray();
         ReportTrace($"received Command \"{BinaryDataFormatter.ToEscapedText(bytes)}\"", TraceFlags.Detail);
-        session.Queue.Enqueue(bytes);
-        try { session.Signal.Set(); }
-        catch (ObjectDisposedException) when (!session.Active || session.Transport.IsQuarantined) { return false; }
-        return Ready;
+        return session.TryEnqueue(bytes);
     }
 
     /// <summary>Applies protocol settings immediately when safe, otherwise stages them for the next receive-message boundary.</summary>
@@ -542,15 +621,7 @@ public sealed class SerialChannel : IDisposable
     public void WaitForIdle()
     {
         ThrowIfDisposed();
-        var session = txSession;
-        if (session is null) return;
-        WaitHandle[] waits = [session.Transport.QuarantineSignal, session.StopSignal];
-        try
-        {
-            while (ReferenceEquals(txSession, session) && session.Active && Ready && session.HaveWork)
-                if (WaitHandle.WaitAny(waits, 5) != WaitHandle.WaitTimeout) return;
-        }
-        catch (ObjectDisposedException) when (!session.Active) { }
+        txSession?.WaitForIdle();
     }
 
     private void StartConnectionMaintenance()
@@ -728,11 +799,12 @@ public sealed class SerialChannel : IDisposable
     {
         var retiring = new RetiringSession(port!, txSession, receivePipeline);
         retirement = retiring;
+        // Serialize command admission with Stop before publishing detachment.
+        retiring.Transmit?.Stop();
         ConnectionState = SerialConnectionState.Disconnecting;
         port = null;
         txSession = null;
         receivePipeline = null;
-        retiring.Transmit?.Stop();
         retiring.Transport.StopAdmission();
         lastSignalState = null;
         lock (protocolLock) pendingProtocolSettings = null;
@@ -861,8 +933,7 @@ public sealed class SerialChannel : IDisposable
                                 }
                                 if (!session.Active || session.Transport.IsQuarantined) break;
                                 session.Stopwatch.Restart(); offset = tx.Length;
-                                Telemetry.RecordMessageTransmitted();
-                                ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(tx)}");
+                                CompleteTransmission(session, tx);
                             }
                             else WaitHandle.WaitAny(pacingWaits, 1);
                         }
@@ -880,8 +951,7 @@ public sealed class SerialChannel : IDisposable
                             session.Stopwatch.Restart();
                             if (offset == tx.Length)
                             {
-                                Telemetry.RecordMessageTransmitted();
-                                ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(tx)}");
+                                CompleteTransmission(session, tx);
                             }
                         }
                         else WaitHandle.WaitAny(pacingWaits, 1);
@@ -895,28 +965,34 @@ public sealed class SerialChannel : IDisposable
                 }
                 else
                 {
-                    session.SetTransmitting(false);
-                    if (session.Queue.TryDequeue(out var command))
+                    if (session.TakeNext() is { } command)
                     {
                         millisecondsBetweenMessages = MillisecondsBetweenMessages;
                         millisecondsBetweenBytes = MillisecondsBetweenBytes;
                         offset = 0;
                         var settings = session.ProtocolSettings;
                         tx = settings.EncodeFrame(command);
-                        session.SetTransmitting(true);
                     }
-                    else WaitHandle.WaitAny(idleWaits, 1000);
+                    else WaitHandle.WaitAny(idleWaits);
                 }
             }
         }
         catch (Exception e) { if (session.Active) ReportError($"fatal Transmit exception: {e}"); }
         finally
         {
-            session.SetTransmitting(false);
-            session.Stop();
             session.Dispose();
             ReportTrace("ending Transmit thread.", TraceFlags.Detail);
         }
+    }
+
+    private void CompleteTransmission(TxSession session, byte[] wire)
+    {
+        try
+        {
+            Telemetry.RecordMessageTransmitted();
+            ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(wire)}");
+        }
+        finally { session.CompleteCommand(); }
     }
 
     private void OnBytesAcquired(ReadOnlyMemory<byte> bytes)

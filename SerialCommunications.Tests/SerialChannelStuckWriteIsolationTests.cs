@@ -25,7 +25,10 @@ public sealed class SerialChannelStuckWriteIsolationTests
         Assert.True(device.Command(new byte[] { 0x11 }));
         Assert.True(original.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
 
+        var idleWaiters = Task.WhenAll(Task.Run(device.WaitForIdle), Task.Run(device.WaitForIdle));
         var disconnect = Task.Run(device.Disconnect);
+        await idleWaiters.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.False(original.WriteExited.IsSet);
         Assert.False(await disconnect.WaitAsync(TimeSpan.FromSeconds(8)));
         Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
         Assert.False(device.ConnectionRequested);

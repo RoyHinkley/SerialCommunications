@@ -49,6 +49,120 @@ public sealed class SerialChannelSemanticsTests
     }
 
     [Fact]
+    public void Transmit_work_survives_queue_to_worker_handoff_and_stops_admission_on_retirement()
+    {
+        var factory = new FakeSerialTransportFactory();
+        factory.Enqueue();
+        var transport = new TransportSession(factory, new SerialPortSettings("TEST"));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, transport.Acquire());
+        using var session = new SerialChannel.TxSession(transport, SerialProtocolSettings.None());
+        try
+        {
+            Assert.False(session.HaveWork);
+            Assert.True(session.TryEnqueue(new byte[] { 0x41 }));
+            Assert.True(session.HaveWork);
+
+            // The queue is now empty, but the worker owns the command and has not completed it.
+            Assert.Equal(new byte[] { 0x41 }, session.TakeNext());
+            Assert.Null(session.TakeNext());
+            Assert.True(session.HaveWork);
+
+            Assert.True(session.TryEnqueue(new byte[] { 0x42 }));
+            session.CompleteCommand();
+            Assert.True(session.HaveWork);
+            Assert.Equal(new byte[] { 0x42 }, session.TakeNext());
+            Assert.True(session.HaveWork);
+            session.CompleteCommand();
+            Assert.False(session.HaveWork);
+
+            Assert.True(session.TryEnqueue(new byte[] { 0x43 }));
+            Assert.NotNull(session.TakeNext());
+            Assert.True(session.TryEnqueue(new byte[] { 0x44 }));
+            session.Stop();
+            Assert.False(session.HaveWork);
+            Assert.False(session.TryEnqueue(new byte[] { 0x45 }));
+            Assert.Null(session.TakeNext());
+            session.CompleteCommand(); // A late completion cannot revive abandoned work.
+            Assert.False(session.HaveWork);
+            session.Dispose();
+            Assert.False(session.TryEnqueue(new byte[] { 0x46 }));
+            session.WaitForIdle(); // A late waiter must not access disposed handles.
+        }
+        finally
+        {
+            session.Stop();
+            transport.Shutdown(TimeSpan.FromSeconds(2), _ => { });
+            transport.FinishRetirement();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Idle_wait_observes_all_admitted_work_until_last_write_completes(bool bytePaced)
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        using var firstEntered = new ManualResetEventSlim(false);
+        using var secondEntered = new ManualResetEventSlim(false);
+        using var firstGate = new ManualResetEventSlim(false);
+        using var secondGate = new ManualResetEventSlim(false);
+        var writeCount = 0;
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name != "write") return;
+            if (Interlocked.Increment(ref writeCount) == 1)
+            {
+                firstEntered.Set();
+                firstGate.Wait();
+            }
+            else
+            {
+                secondEntered.Set();
+                secondGate.Wait();
+            }
+        };
+        var deadlines = new TransportSession.MediationTimeouts(
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2));
+        using var channel = new SerialChannel(new SerialPortSettings("TEST"), factory, mediationTimeouts: deadlines)
+        {
+            MillisecondsBetweenBytes = bytePaced ? 0 : -1
+        };
+        Assert.True(channel.Connect());
+        try
+        {
+            Assert.True(channel.Command(bytePaced ? new byte[] { 0x41, 0x42 } : new byte[] { 0x41 }));
+            Assert.True(firstEntered.Wait(TimeSpan.FromSeconds(2)));
+            if (!bytePaced) Assert.True(channel.Command(new byte[] { 0x42 }));
+            Assert.True(channel.HaveWork);
+            Assert.True(channel.Busy);
+            Assert.False(channel.Free);
+
+            var idle = Task.Run(channel.WaitForIdle);
+            firstGate.Set();
+            Assert.True(secondEntered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.True(channel.HaveWork);
+            Assert.True(channel.Busy);
+            Assert.False(channel.Free);
+            Assert.False(idle.IsCompleted);
+            Assert.Equal(bytePaced ? 0 : 1, channel.Telemetry.MessagesTransmitted);
+
+            secondGate.Set();
+            await idle.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.False(channel.HaveWork);
+            Assert.False(channel.Busy);
+            Assert.True(channel.Free);
+            Assert.Equal(bytePaced ? 1 : 2, channel.Telemetry.MessagesTransmitted);
+            Assert.Equal(2, transport.WriteCalls);
+        }
+        finally
+        {
+            firstGate.Set();
+            secondGate.Set();
+        }
+    }
+
+    [Fact]
     public void Suppressed_invalid_message_still_counts_as_received()
     {
         var options = TestCrc();
