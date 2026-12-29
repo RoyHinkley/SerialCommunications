@@ -37,6 +37,7 @@ public sealed class ReceivedData
     public ReadOnlyMemory<byte> PrefixBytes => prefixBytes;
 
     /// <summary>The message payload P after removal of framing and check elements that were unambiguously recognized.</summary>
+    /// <remarks>When framing is invalid, the remaining bytes may be unclassified evidence rather than a complete payload.</remarks>
     public ReadOnlyMemory<byte> PayloadBytes => payloadBytes;
 
     /// <summary>All recognized wire bytes following payload P, including configured E and C in their wire order.</summary>

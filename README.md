@@ -86,7 +86,7 @@ Transmit and receive use the same `SerialProtocolSettings` snapshot semantics. `
 
 ## Receiving data
 
-`DataReceived` supplies a `ReceivedData` value containing byte-oriented evidence about the completed message. `WireBytes` preserves the complete recognized wire frame, including framing and check elements; `PayloadBytes` contains P. Applicable check results and CRC-specific evidence are retained separately. Text decoding is intentionally not performed by the library.
+`DataReceived` supplies a `ReceivedData` value containing byte-oriented evidence about the completed message. `WireBytes` preserves the complete recognized wire frame, including framing and check elements; `PayloadBytes` contains P. Applicable check results and CRC-specific evidence are retained separately. Text decoding is intentionally not performed by the library. A candidate missing required framing/check fields is reported with `FramingValid=false` and exact `WireBytes`; unclassified remaining bytes are not assigned invented framing or check fields. A corrupt stream can yield multiple rejected candidates. Telemetry counts each recognized candidate even when invalid-message suppression prevents its delivery.
 
 `SerialChannelTelemetry.MessagesReceived` counts framed/decoded messages even when a failed check causes a message to be suppressed from consumer delivery. `CheckFailures` independently counts failed checks. These counters advance at decoding, independently of consumer delivery. Bytes or decoded messages from a retired or quarantined session do not update the replacement's receive state.
 
