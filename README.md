@@ -108,10 +108,10 @@ From the repository root:
 
 ```text
 dotnet build SerialCommunications.slnx
-dotnet test SerialCommunications.slnx
+dotnet test SerialCommunications.slnx --filter "Category!=Hardware"
 ```
 
-The solution contains both the library and `SerialCommunications.Tests`. The ordinary test suite exercises framing, checks, receive processing, lifecycle/recovery behavior, telemetry, and related communications semantics without depending on a GUI or physical serial hardware. Real-port integration tests are opt-in so normal CI remains hardware-independent.
+The solution contains both the library and `SerialCommunications.Tests`. The ordinary test suite exercises framing, checks, receive processing, lifecycle/recovery behavior, telemetry, and related communications semantics without depending on a GUI or physical serial hardware. Real-port integration tests are opt-in so normal CI remains hardware-independent. To enable them, explicitly set `SERIAL_TEST_DUT_PORT` and `SERIAL_TEST_PEER_PORT` to the connected test endpoints and select the hardware category (or an individual test). There are no implicit COM-port defaults. RTS/CTS tests additionally require `SERIAL_TEST_RTS_CTS=1` and the specified modem-control wiring; operator-coordinated removal tests require `SERIAL_TEST_PHYSICAL_LOSS=1`. Run physical-loss and blocked-flow-control tests separately with suitable hardware and an operator present: a driver hang may leave the OS port unavailable even though the channel returns.
 
 ## Design boundary
 

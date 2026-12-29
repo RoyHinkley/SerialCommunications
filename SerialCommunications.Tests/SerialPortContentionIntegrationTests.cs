@@ -10,6 +10,7 @@ namespace SerialCommunications.Tests;
 /// exercise the same SerialCommunications behavior unchanged on Windows and Linux.
 /// </summary>
 [Collection(SerialHardwareCollection.Name)]
+[Trait("Category", "Hardware")]
 public sealed class SerialPortContentionIntegrationTests
 {
     private const int BaudRate = 9600;

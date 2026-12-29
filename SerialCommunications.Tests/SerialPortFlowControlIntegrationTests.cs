@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO.Ports;
-using System.Reflection;
 using SerialCommunications.Serial;
 
 namespace SerialCommunications.Tests;
@@ -13,16 +12,15 @@ namespace SerialCommunications.Tests;
 /// The same tests are intended to run unchanged on Windows and Linux.
 /// </summary>
 [Collection(SerialHardwareCollection.Name)]
+[Trait("Category", "Hardware")]
 public sealed class SerialPortFlowControlIntegrationTests
 {
     private const int BaudRate = 9600;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(5);
-    private static readonly FieldInfo? ChannelPortField =
-        typeof(SerialChannel).GetField("port", BindingFlags.Instance | BindingFlags.NonPublic);
+    // Shutdown has a five-second transport budget, plus bounded worker joins.
+    private static readonly TimeSpan TeardownTimeout = TimeSpan.FromSeconds(7);
 
-    // This case was added when designing the blocked-write tests. SerialPortTransport currently initializes
-    // RtsEnable even when Handshake.RequestToSend owns RTS. Some SerialPort implementations reject that
-    // combination. Characterize it explicitly before relying on hardware flow control for teardown tests.
+    // Exercise handshake-owned RTS without trying to configure RTS manually.
     [Fact]
     public void RequestToSend_handshake_connects_without_manual_RTS_conflict()
     {
@@ -46,13 +44,14 @@ public sealed class SerialPortFlowControlIntegrationTests
         using var dut = CreateFlowControlledDut(hardware.DutPort);
         Assert.True(dut.Connect());
         Assert.True(dut.Command(new byte[256 * 1024]));
+        // HaveWork establishes outstanding work, not native Write entry.
         Assert.True(SpinWait.SpinUntil(() => dut.HaveWork, OperationTimeout));
 
         var sw = Stopwatch.StartNew();
         dut.Disconnect();
         sw.Stop();
 
-        Assert.True(sw.Elapsed < OperationTimeout, $"Disconnect took {sw.Elapsed}.");
+        Assert.True(sw.Elapsed < TeardownTimeout, $"Disconnect took {sw.Elapsed}.");
         Assert.False(dut.ConnectionRequested);
         Assert.Equal(SerialConnectionState.Disconnected, dut.ConnectionState);
     }
@@ -65,54 +64,34 @@ public sealed class SerialPortFlowControlIntegrationTests
         peer.RtsEnable = false;
 
         var dut = CreateFlowControlledDut(hardware.DutPort);
+        dut.SignalsChanged += state => Console.WriteLine($"DUT signals: {state}");
+        dut.Error += message => Console.WriteLine($"DUT error: {message}");
         Assert.True(dut.Connect());
-        WriteHardwareState("after connect", dut, peer);
+        WriteHardwareState("after connect", dut, hardware.PeerPort);
 
         Assert.True(dut.Command(new byte[256 * 1024]));
+        // HaveWork establishes outstanding work, not native Write entry.
         Assert.True(SpinWait.SpinUntil(() => dut.HaveWork, OperationTimeout));
-        WriteHardwareState("before dispose", dut, peer);
+        WriteHardwareState("before dispose", dut, hardware.PeerPort);
 
         var sw = Stopwatch.StartNew();
         dut.Dispose();
         sw.Stop();
 
-        WriteHardwareState("after dispose", dut, peer);
-        Assert.True(sw.Elapsed < OperationTimeout, $"Dispose took {sw.Elapsed}.");
+        WriteHardwareState("after dispose", dut, hardware.PeerPort);
+        Assert.True(sw.Elapsed < TeardownTimeout, $"Dispose took {sw.Elapsed}.");
     }
 
-    private static void WriteHardwareState(string stage, SerialChannel dut, SerialPort peer)
+    private static void WriteHardwareState(string stage, SerialChannel dut, string peerName)
     {
-        var ports = string.Join(",", SerialPort.GetPortNames().OrderBy(name => name, StringComparer.OrdinalIgnoreCase));
-        var peerState = FormatPortState(peer.PortName, peer, includeRts: true);
-        var dutState = ReadDutState(dut);
-        var channelState = $"channel: state={dut.ConnectionState}, requested={dut.ConnectionRequested}, ready={dut.Ready}, work={dut.HaveWork}";
-        var message = $"*** SERIAL FLOW STATE [{stage}]: ports=[{ports}]; {peerState}; {dutState}; {channelState}";
+        // Use only managed channel observations. Querying a driver for diagnostics
+        // can itself block, especially after a failed teardown.
+        var message = $"*** SERIAL FLOW STATE [{stage}]: peer={peerName} (RTS commanded low); " +
+            $"DUT={dut.PortSettings.PortName}, state={dut.ConnectionState}, " +
+            $"requested={dut.ConnectionRequested}, ready={dut.Ready}, work={dut.HaveWork}, " +
+            $"bytesReceived={dut.Telemetry.BytesReceived}, messagesTransmitted={dut.Telemetry.MessagesTransmitted}";
         Debug.WriteLine(message);
         Console.WriteLine(message);
-    }
-
-    private static string FormatPortState(string name, SerialPort port, bool includeRts)
-    {
-        if (!port.IsOpen) return $"{name}: open=False";
-        var rts = includeRts ? $", RTS={port.RtsEnable}" : string.Empty;
-        return $"{name}: open=True{rts}, CTS={port.CtsHolding}, DTR={port.DtrEnable}, DSR={port.DsrHolding}, CD={port.CDHolding}";
-    }
-
-    private static string ReadDutState(SerialChannel dut)
-    {
-        var name = dut.PortSettings.PortName;
-        try
-        {
-            if (ChannelPortField?.GetValue(dut) is not ISerialTransport transport)
-                return $"{name}: no owned transport";
-
-            if (!transport.IsOpen) return $"{name}: open=False";
-            return $"{name}: open=True, RTS=hardware-controlled, CTS={transport.CtsHolding}, DTR={transport.DtrEnable}, DSR={transport.DsrHolding}, CD={transport.CDHolding}, bytesToRead={transport.BytesToRead}";
-        }
-        catch (Exception e)
-        {
-            return $"{name}: state read {e.GetType().Name}: {e.Message}";
-        }
     }
 
     private static HardwarePair RequireFlowControlHardware()

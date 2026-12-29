@@ -10,6 +10,7 @@ namespace SerialCommunications.Tests;
 /// worker observed them.
 /// </summary>
 [Collection(SerialHardwareCollection.Name)]
+[Trait("Category", "Hardware")]
 public sealed class SerialPortReceiveActivityIntegrationTests
 {
     private const int BaudRate = 9600;

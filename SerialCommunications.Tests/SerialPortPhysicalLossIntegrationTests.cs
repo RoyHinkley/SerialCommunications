@@ -10,6 +10,7 @@ namespace SerialCommunications.Tests;
 /// SerialChannel behavior on every platform.
 /// </summary>
 [Collection(SerialHardwareCollection.Name)]
+[Trait("Category", "Hardware")]
 public sealed class SerialPortPhysicalLossIntegrationTests
 {
     private const int BaudRate = 9600;

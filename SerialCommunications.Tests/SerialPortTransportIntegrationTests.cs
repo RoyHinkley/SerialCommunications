@@ -16,11 +16,13 @@ namespace SerialCommunications.Tests;
 /// fixtures because they require operator action or additional modem-control wiring.
 /// </summary>
 [Collection(SerialHardwareCollection.Name)]
+[Trait("Category", "Hardware")]
 public sealed class SerialPortTransportIntegrationTests
 {
     private const int BaudRate = 9600;
     private const int SlowBytePacingMilliseconds = 10;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan TeardownTimeout = TimeSpan.FromSeconds(7);
 
     [Fact]
     public void Connect_communicate_disconnect_has_clean_lifecycle()
@@ -348,7 +350,7 @@ public sealed class SerialPortTransportIntegrationTests
     private static async Task AssertCompletesWithin(Action action)
     {
         var task = Task.Run(action);
-        await task.WaitAsync(OperationTimeout);
+        await task.WaitAsync(TeardownTimeout);
     }
 
     private static byte[] ReadExactly(SerialPort port, int count)

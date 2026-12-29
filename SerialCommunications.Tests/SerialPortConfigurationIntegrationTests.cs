@@ -10,6 +10,7 @@ namespace SerialCommunications.Tests;
 /// configuration properties.
 /// </summary>
 [Collection(SerialHardwareCollection.Name)]
+[Trait("Category", "Hardware")]
 public sealed class SerialPortConfigurationIntegrationTests
 {
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(5);
