@@ -15,7 +15,7 @@ internal sealed class ReceivePump : IDisposable
     private readonly Action silenceElapsed;
     private readonly Action<Exception>? acquisitionError;
     private readonly Func<TimeSpan> silenceInterval;
-    private readonly AutoResetEvent signal = new(false);
+    private readonly AutoResetEvent signal;
     private readonly Thread worker;
     private readonly WaitHandle? quarantineSignal;
     private volatile bool active = true;
@@ -27,10 +27,15 @@ internal sealed class ReceivePump : IDisposable
         Action silenceElapsed,
         TimeSpan silenceInterval,
         Action<Exception>? acquisitionError = null)
-        : this(acquireAvailable, silenceElapsed, () => silenceInterval, acquisitionError)
+        : this(acquireAvailable, silenceElapsed, FixedSilenceInterval(silenceInterval), acquisitionError)
+    {
+    }
+
+    internal static Func<TimeSpan> FixedSilenceInterval(TimeSpan silenceInterval)
     {
         if (silenceInterval <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(silenceInterval), "Silence interval must be greater than zero.");
+        return () => silenceInterval;
     }
 
     public ReceivePump(
@@ -38,15 +43,26 @@ internal sealed class ReceivePump : IDisposable
         Action silenceElapsed,
         Func<TimeSpan> silenceInterval,
         Action<Exception>? acquisitionError = null,
-        WaitHandle? quarantineSignal = null)
+        WaitHandle? quarantineSignal = null,
+        Action<Thread>? beforeWorkerStart = null)
     {
         this.acquireAvailable = acquireAvailable ?? throw new ArgumentNullException(nameof(acquireAvailable));
         this.silenceElapsed = silenceElapsed ?? throw new ArgumentNullException(nameof(silenceElapsed));
         this.silenceInterval = silenceInterval ?? throw new ArgumentNullException(nameof(silenceInterval));
         this.acquisitionError = acquisitionError;
         this.quarantineSignal = quarantineSignal;
-        worker = new Thread(Run) { Name = "serial receive acquisition", IsBackground = true };
-        worker.Start();
+        signal = new(false);
+        try
+        {
+            worker = new Thread(Run) { Name = "serial receive acquisition", IsBackground = true };
+            beforeWorkerStart?.Invoke(worker);
+            worker.Start();
+        }
+        catch
+        {
+            signal.Dispose(); // No worker started to take ownership of the handle.
+            throw;
+        }
     }
 
     public void SignalDataAvailable()

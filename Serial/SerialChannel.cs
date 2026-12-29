@@ -141,6 +141,8 @@ public sealed class SerialChannel : IDisposable
     private readonly ISerialTransportFactory transportFactory;
     private readonly TransportSession.AcquisitionTimeouts? acquisitionTimeouts;
     private readonly TransportSession.MediationTimeouts? mediationTimeouts;
+    // Internal fault-injection hook, invoked immediately before starting a communications worker.
+    private readonly Action<Thread>? beforeWorkerStart;
     private readonly HashSet<TransportSession> retiredSessions = [];
     private int maximumOutstandingAbandonedSessions = 1;
     private volatile bool capacityExhausted;
@@ -378,18 +380,12 @@ public sealed class SerialChannel : IDisposable
     private sealed class AcquisitionAttempt(TransportSession transport, bool recovery)
     {
         private int abandoned;
-        private int published;
         public TransportSession Transport { get; } = transport;
         public bool Recovery { get; } = recovery;
-        public ManualResetEventSlim Completion { get; } = new(false);
+        public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool Abandoned => Volatile.Read(ref abandoned) != 0;
-        public bool Published => Volatile.Read(ref published) != 0;
-        public void Abandon() { Interlocked.Exchange(ref abandoned, 1); Completion.Set(); }
-        public void Complete(bool wasPublished)
-        {
-            if (wasPublished) Interlocked.Exchange(ref published, 1);
-            Completion.Set();
-        }
+        public void Abandon() { Interlocked.Exchange(ref abandoned, 1); Completion.TrySetResult(false); }
+        public void Complete(bool wasPublished) => Completion.TrySetResult(wasPublished);
     }
 
     /// <summary>Creates a channel from serial-port settings using the default protocol and recovery behavior.</summary>
@@ -400,12 +396,14 @@ public sealed class SerialChannel : IDisposable
 
     internal SerialChannel(SerialPortSettings portSettings, ISerialTransportFactory transportFactory,
         TransportSession.AcquisitionTimeouts? acquisitionTimeouts = null,
-        TransportSession.MediationTimeouts? mediationTimeouts = null)
+        TransportSession.MediationTimeouts? mediationTimeouts = null,
+        Action<Thread>? beforeWorkerStart = null)
     {
         PortSettings = portSettings ?? throw new ArgumentNullException(nameof(portSettings));
         this.transportFactory = transportFactory ?? throw new ArgumentNullException(nameof(transportFactory));
         this.acquisitionTimeouts = acquisitionTimeouts;
         this.mediationTimeouts = mediationTimeouts;
+        this.beforeWorkerStart = beforeWorkerStart;
         var reader = notifications.Reader;
         _ = Task.Run(() => DeliverNotifications(reader));
     }
@@ -511,7 +509,8 @@ public sealed class SerialChannel : IDisposable
 
     /// <summary>Requests a connection and waits for the current acquisition attempt to complete.</summary>
     /// <remarks>
-    /// A failed initial acquisition leaves connection intent set and automatic recovery may continue. Calls made
+    /// A failed initial acquisition leaves connection intent set and automatic recovery may continue.
+    /// If maintenance itself cannot start, no acquisition is attempted; an explicit retry is required. Calls made
     /// while already connecting or connected are rejected, reported through <see cref="Error"/>, and return false.
     /// Call <see cref="Disconnect"/> first to abandon an in-progress acquisition intentionally.
     /// Returns false without starting a new attempt during retirement or if outstanding abandoned work exhausts session capacity.
@@ -538,12 +537,19 @@ public sealed class SerialChannel : IDisposable
                 return false;
             }
             ConnectionRequested = true;
+            // A successful acquisition must have a maintenance owner. Do not start one if
+            // we could not establish that owner.
+            try { StartConnectionMaintenance(); }
+            catch (Exception e)
+            {
+                BeginRecoveryPeriod();
+                ConnectionState = SerialConnectionState.Unavailable;
+                ReportError($"connection maintenance startup failed: {e}");
+                return false;
+            }
             attempt = StartAcquisition(false);
-            StartConnectionMaintenance();
         }
-        if (attempt is null) return false;
-        attempt.Completion.Wait();
-        return attempt.Published;
+        return attempt?.Completion.Task.GetAwaiter().GetResult() ?? false;
     }
 
     // Called only with lifecycleLock held. Retain retired sessions until both their retirement
@@ -587,10 +593,17 @@ public sealed class SerialChannel : IDisposable
         }
         catch (Exception e)
         {
+            // A coordinator that never started has not admitted any underlying operation.
+            if (acquisitionAttempt is { } unstarted)
+            {
+                unstarted.Transport.StopAdmission();
+                unstarted.Transport.FinishRetirement();
+                unstarted.Complete(false);
+            }
             acquisitionAttempt = null;
-            if (recovery) RecordRecoveryFailure(e); else ReportError($"Connect failed: {e}");
             ConnectionState = SerialConnectionState.Unavailable;
             if (!recovery) BeginRecoveryPeriod();
+            if (recovery) RecordRecoveryFailure(e); else ReportError($"Connect failed: {e}");
             return null;
         }
     }
@@ -620,81 +633,127 @@ public sealed class SerialChannel : IDisposable
     {
         Exception? failure = null;
         SerialSignalState? initialSignals = null;
-        try
-        {
-            attempt.Transport.DataReceived += RxDetected;
-            attempt.Transport.PinChanged += PinChanged;
-            var result = attempt.Transport.Acquire();
-            if (result != TransportSession.OperationResult.Succeeded)
-                failure = attempt.Transport.LastFailure ?? new IOException($"transport acquisition returned {result}.");
-            else
-            {
-                // Verify the open state and sample the initial signals before publication, without
-                // holding lifecycleLock. An ordinary modem-query error is not a transport loss.
-                result = attempt.Transport.GetOpen(out var isOpen);
-                if (result != TransportSession.OperationResult.Succeeded || !isOpen)
-                    failure = attempt.Transport.LastFailure ?? new IOException($"transport open-state verification returned {result}, open={isOpen}.");
-                else if (TryReadSignals(attempt.Transport, false, out var state))
-                    initialSignals = state;
-            }
-        }
-        catch (Exception e) { failure = e; }
-
+        TxSession? candidateTransmit = null;
+        SerialMessagePipeline? candidateReceive = null;
         var published = false;
-        lock (lifecycleLock)
-        {
-            var current = ReferenceEquals(acquisitionAttempt, attempt);
-            if (current) acquisitionAttempt = null;
-            if (failure is null && attempt.Transport.IsQuarantined)
-                failure = new IOException("transport was quarantined before publication.");
-            if (failure is null && current && !attempt.Abandoned && !disposed && ConnectionRequested)
-            {
-                port = attempt.Transport;
-                pendingProtocolSettings = null;
-                CreateCommsSession();
-                var session = txSession!;
-                session.Thread = StartThread(() => Transmit(session), "transmit");
-                ConnectionState = SerialConnectionState.Connected;
-                if (attempt.Recovery)
-                {
-                    Telemetry.RecordSuccessfulRecovery();
-                    ReportTrace($"connection recovered after {RecoveryAttempts} attempt{(RecoveryAttempts == 1 ? "" : "s")} and {recoverySw.Elapsed.TotalSeconds:0.0} s.");
-                    recoveryFailureSignature = null;
-                    repeatedRecoveryFailures = 0;
-                }
-                else ReportTrace("connected.");
-                if (initialSignals is { } state) PublishSignalState(state, force: true);
-                Dispatch(Connected, nameof(Connected));
-                published = true;
-            }
-            else
-            {
-                TrackRetired(attempt.Transport);
-                if (failure is not null && current && !attempt.Abandoned && !disposed && ConnectionRequested)
-                {
-                    if (attempt.Recovery) RecordRecoveryFailure(failure); else ReportError($"Connect failed: {failure}");
-                    ConnectionState = SerialConnectionState.Unavailable;
-                    if (!attempt.Recovery) BeginRecoveryPeriod();
-                }
-            }
-        }
-
+        var transport = attempt.Transport;
         try
         {
-            if (!published) ReleaseAcquisitionTransport(attempt.Transport);
-        }
-        finally { attempt.Complete(published); }
-    }
+            try
+            {
+                transport.DataReceived += RxDetected;
+                transport.PinChanged += PinChanged;
+                var result = transport.Acquire();
+                if (result != TransportSession.OperationResult.Succeeded)
+                    failure = transport.LastFailure ?? new IOException($"transport acquisition returned {result}.");
+                else
+                {
+                    // Verify open state and sample initial signals without lifecycleLock.
+                    // An ordinary modem-query error is not a transport loss.
+                    result = transport.GetOpen(out var isOpen);
+                    if (result != TransportSession.OperationResult.Succeeded || !isOpen)
+                        failure = transport.LastFailure ?? new IOException($"transport open-state verification returned {result}, open={isOpen}.");
+                    else if (TryReadSignals(transport, false, out var state))
+                        initialSignals = state;
+                }
+            }
+            catch (Exception e) { failure = e; }
 
-    private void ReleaseAcquisitionTransport(TransportSession transport)
-    {
-        try
-        {
-            transport.DataReceived -= RxDetected;
-            transport.PinChanged -= PinChanged;
-            transport.Shutdown(TransportShutdownTimeout, ReportError);
+            lock (lifecycleLock)
+            {
+                var current = ReferenceEquals(acquisitionAttempt, attempt);
+                var mayPublish = current && !attempt.Abandoned && !disposed && ConnectionRequested;
+                if (failure is null && mayPublish && !transport.IsQuarantined)
+                {
+                    try
+                    {
+                        // Prepare a complete pair of communications workers before publication.
+                        // No receive notification or command can reach this candidate yet.
+                        var transmit = candidateTransmit = new TxSession(transport, protocolSettings,
+                            (message, flags) => ReportTrace(message, flags, transport.EndpointName));
+                        candidateReceive = CreateReceivePipeline(transport);
+                        transmit.Thread = StartThread(() => Transmit(transmit), "transmit");
+                    }
+                    catch (Exception e) { failure = e; }
+                }
+
+                if (failure is null && transport.IsQuarantined)
+                    failure = new IOException("transport was quarantined before publication.");
+
+                if (failure is null && mayPublish)
+                {
+                    pendingProtocolSettings = null;
+                    lastSignalState = null;
+                    rxSw.Reset();
+                    txSession = candidateTransmit!;
+                    receivePipeline = candidateReceive!;
+                    port = transport;
+                    ConnectionState = SerialConnectionState.Connected;
+                    acquisitionAttempt = null;
+                    published = true; // Ownership passed to the channel; do not release it as a candidate.
+
+                    if (attempt.Recovery)
+                    {
+                        Telemetry.RecordSuccessfulRecovery();
+                        ReportTrace($"connection recovered after {RecoveryAttempts} attempt{(RecoveryAttempts == 1 ? "" : "s")} and {recoverySw.Elapsed.TotalSeconds:0.0} s.");
+                        recoveryFailureSignature = null;
+                        repeatedRecoveryFailures = 0;
+                    }
+                    else ReportTrace("connected.");
+                    if (initialSignals is { } state) PublishSignalState(state, force: true);
+                    Dispatch(Connected, nameof(Connected));
+                }
+                else
+                {
+                    if (current) acquisitionAttempt = null;
+                    if (failure is not null && mayPublish)
+                    {
+                        ConnectionState = SerialConnectionState.Unavailable;
+                        if (!attempt.Recovery) BeginRecoveryPeriod();
+                    }
+                    TrackRetired(transport);
+                    if (failure is not null && mayPublish)
+                    {
+                        if (attempt.Recovery) RecordRecoveryFailure(failure);
+                        else ReportError($"Connect failed: {failure}", transport.EndpointName);
+                    }
+                }
+            }
         }
-        finally { transport.FinishRetirement(); }
+        catch (Exception e)
+        {
+            // Unexpected coordinator failure must not leave an acquisition registered or escape
+            // the background thread. A committed publication is owned by normal retirement.
+            if (!published)
+            {
+                lock (lifecycleLock)
+                {
+                    if (ReferenceEquals(acquisitionAttempt, attempt))
+                    {
+                        acquisitionAttempt = null;
+                        if (!attempt.Abandoned && !disposed && ConnectionRequested)
+                        {
+                            ConnectionState = SerialConnectionState.Unavailable;
+                            if (!attempt.Recovery) BeginRecoveryPeriod();
+                        }
+                    }
+                    TrackRetired(transport);
+                }
+            }
+            ReportError($"acquisition coordinator exception: {e}", transport.EndpointName);
+        }
+        finally
+        {
+            try
+            {
+                if (!published)
+                {
+                    try { ReleaseSessionResources(transport, candidateTransmit, candidateReceive); }
+                    finally { transport.FinishRetirement(); }
+                }
+            }
+            finally { attempt.Complete(published); }
+        }
     }
 
     private void AbandonAcquisition()
@@ -823,7 +882,7 @@ public sealed class SerialChannel : IDisposable
                     }
                 }
                 if (observed is not null && cycle.Active) CheckConnection(cycle, observed);
-                attempt?.Completion.Wait();
+                if (attempt is not null) _ = attempt.Completion.Task.GetAwaiter().GetResult();
             }
         }
         catch (Exception e) { if (cycle.Active) ReportError($"connection maintenance exception: {e}"); }
@@ -899,26 +958,21 @@ public sealed class SerialChannel : IDisposable
         else if (repeatedRecoveryFailures == 4) ReportError("continuing recovery attempts despite 4 identical failures; further identical failures will be suppressed until the result changes.");
     }
 
-    private void CreateCommsSession()
-    {
-        var current = port!;
-        txSession = new TxSession(current, protocolSettings,
-            (message, flags) => ReportTrace(message, flags, current.EndpointName));
-        lastSignalState = null;
-        rxSw.Reset();
-        receivePipeline = new SerialMessagePipeline(
+    private SerialMessagePipeline CreateReceivePipeline(TransportSession current) =>
+        new SerialMessagePipeline(
             current, protocolSettings.CreateMessageDecoder(),
             message => HandleDecodedMessage(current, message),
             () => TimeSpan.FromMilliseconds(Math.Max(1, MaximumMillisecondsSilenceInMessage)),
             e => ReportReceiveError(current, $"receive exception: {e}"),
             e => ReportReceiveError(current, $"receive consumer exception: {e}"),
             bytes => OnBytesAcquired(current, bytes),
-            message => OnMessageDecoded(current, message));
-    }
+            message => OnMessageDecoded(current, message),
+            beforeWorkerStart: beforeWorkerStart);
 
     private Thread StartThread(ThreadStart action, string role)
     {
         var thread = new Thread(action) { Name = $"SerialChannel {instanceNumber} {role}", IsBackground = true };
+        beforeWorkerStart?.Invoke(thread);
         thread.Start(); return thread;
     }
 
@@ -945,43 +999,51 @@ public sealed class SerialChannel : IDisposable
     // Only the caller that detached the session performs orderly release.
     private void ReleaseRetirement(RetiringSession retiring)
     {
-        var p = retiring.Transport;
+        var success = false;
+        try { success = ReleaseSessionResources(retiring.Transport, retiring.Transmit, retiring.Receive); }
+        finally
+        {
+            retiring.Transport.FinishRetirement();
+            CompleteRetirement(retiring, success);
+        }
+    }
+
+    // Shared release for published sessions and partially constructed acquisition candidates.
+    // No lifecycleLock is held. A worker that never started has no owner to dispose its handles.
+    private bool ReleaseSessionResources(TransportSession p, TxSession? transmit, SerialMessagePipeline? receive)
+    {
         var success = true;
         void WorkerTimeout(string message)
         {
             success = false;
-            if (p.IsQuarantined) ReportError(message);
+            if (p.IsQuarantined) ReportError(message, p.EndpointName);
             else p.Quarantine(message);
         }
 
         try
         {
-            retiring.Receive?.RequestStop();
+            transmit?.Stop();
+            if (transmit is { Thread: null }) transmit.Dispose();
+            receive?.RequestStop();
+            p.StopAdmission();
             p.DataReceived -= RxDetected;
             p.PinChanged -= PinChanged;
-            if (p.Shutdown(TransportShutdownTimeout, ReportError) != TransportSession.OperationResult.Succeeded)
+            if (p.Shutdown(TransportShutdownTimeout, message => ReportError(message, p.EndpointName))
+                != TransportSession.OperationResult.Succeeded)
                 success = false;
 
-            if (retiring.Receive is { } pipeline && !pipeline.WaitForReceiveExit(WorkerJoinTimeout))
-            {
+            if (receive is not null && !receive.WaitForReceiveExit(WorkerJoinTimeout))
                 WorkerTimeout($"receive worker did not stop within {WorkerJoinTimeout.TotalMilliseconds:0} ms; abandoning isolated old pipeline.");
-            }
-            if (retiring.Transmit is { } session && !JoinWorker(session.Thread, WorkerJoinTimeout))
-            {
+            if (transmit is not null && !JoinWorker(transmit.Thread, WorkerJoinTimeout))
                 WorkerTimeout($"transmit worker did not stop within {WorkerJoinTimeout.TotalMilliseconds:0} ms; abandoning isolated old session.");
-            }
         }
         catch (Exception e)
         {
             success = false;
-            p.Quarantine("unexpected retirement coordinator failure; transport release is unconfirmed.");
-            ReportError($"retirement exception: {e}");
+            p.Quarantine("unexpected session release failure; transport release is unconfirmed.");
+            ReportError($"session release exception: {e}", p.EndpointName);
         }
-        finally
-        {
-            p.FinishRetirement();
-            CompleteRetirement(retiring, success);
-        }
+        return success;
     }
 
     private bool WaitForRetirement(RetiringSession retiring)

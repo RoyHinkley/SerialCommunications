@@ -5,6 +5,13 @@ namespace SerialCommunications.Tests;
 public sealed class ReceivePumpTests
 {
     [Fact]
+    public void Invalid_fixed_silence_interval_is_rejected_during_construction()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ReceivePump(() => { }, () => { }, TimeSpan.Zero));
+    }
+
+    [Fact]
     public void Notification_returns_without_waiting_for_acquisition()
     {
         using var entered = new ManualResetEventSlim();

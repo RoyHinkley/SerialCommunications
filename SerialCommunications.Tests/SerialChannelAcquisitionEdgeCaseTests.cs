@@ -8,6 +8,95 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
     private static SerialPortSettings Settings(string portName = "TEST", int baudRate = 115200) => new(portName, baudRate);
     private static SerialRecoveryPolicy FastRecovery() => new(TimeSpan.FromMilliseconds(20));
 
+    [Theory]
+    [InlineData("connection_maintenance", false)]
+    [InlineData("transport_acquisition", false)]
+    [InlineData("serial message dispatch", true)]
+    [InlineData("serial receive acquisition", true)]
+    [InlineData(" transmit", true)]
+    public async Task Worker_startup_failure_does_not_publish_or_strand_an_acquisition(string role, bool acquired)
+    {
+        var factory = new FakeSerialTransportFactory();
+        var first = factory.Enqueue();
+        var replacement = factory.Enqueue();
+        var workers = new ConcurrentQueue<Thread>();
+        var failures = 0;
+        using var device = new SerialChannel(Settings(), factory, beforeWorkerStart: thread =>
+        {
+            var name = thread.Name!;
+            if (name is "serial message dispatch" or "serial receive acquisition" ||
+                name.EndsWith(" transmit", StringComparison.Ordinal))
+                workers.Enqueue(thread);
+            if (name.EndsWith(role, StringComparison.Ordinal) &&
+                Interlocked.Increment(ref failures) == 1)
+                throw new InvalidOperationException("injected worker startup failure");
+        }) { RecoveryPolicy = new SerialRecoveryPolicy(TimeSpan.FromSeconds(1), MaximumAttempts: 0) };
+        var errors = new ConcurrentQueue<string>();
+        var connected = 0;
+        var disconnecting = 0;
+        device.Error += errors.Enqueue;
+        device.Connected += (_, _) => Interlocked.Increment(ref connected);
+        device.Disconnecting += (_, _) => Interlocked.Increment(ref disconnecting);
+
+        Assert.False(await Task.Run(device.Connect).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(SerialConnectionState.Unavailable, device.ConnectionState);
+        Assert.True(device.ConnectionRequested);
+        Assert.False(device.Ready);
+        Assert.False(device.HaveWork);
+        Assert.False(device.Command(new byte[] { 0x41 }));
+        Assert.Equal(acquired ? 1 : 0, factory.Created.Count);
+        Assert.Equal(acquired ? 1 : 0, first.CloseCalls);
+        Assert.Equal(acquired ? 1 : 0, first.DisposeCalls);
+        Assert.Equal(0, first.DataReceivedSubscriptions);
+        Assert.Equal(0, first.PinChangedSubscriptions);
+        Assert.True(SpinWait.SpinUntil(() => workers.All(worker => !worker.IsAlive), TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => errors.Any(error =>
+            error.Contains("injected worker startup failure", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, Volatile.Read(ref connected));
+        Assert.Equal(0, Volatile.Read(ref disconnecting));
+
+        // An explicit subsequent acquisition must work without a disconnect or a stale worker.
+        Assert.True(await Task.Run(device.Connect).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(device.Ready);
+        var active = acquired ? replacement : first;
+        Assert.True(active.IsOpen);
+        Assert.True(device.Command(new byte[] { 0x42 }));
+        Assert.True(active.WriteExited.Wait(TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref connected) == 1, TimeSpan.FromSeconds(2)));
+        Assert.Equal(0, Volatile.Read(ref disconnecting));
+    }
+
+    [Fact]
+    public async Task Failed_worker_startup_during_recovery_allows_a_later_recovery()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var missing = factory.Enqueue();
+        missing.OpenException = new IOException("missing");
+        var failed = factory.Enqueue();
+        var recovered = factory.Enqueue();
+        var starts = 0;
+        using var device = new SerialChannel(Settings(), factory, beforeWorkerStart: thread =>
+        {
+            if (thread.Name!.EndsWith(" transmit", StringComparison.Ordinal) &&
+                Interlocked.Increment(ref starts) == 1)
+                throw new InvalidOperationException("injected recovery worker startup failure");
+        }) { RecoveryPolicy = FastRecovery() };
+        var connected = 0;
+        device.Connected += (_, _) => Interlocked.Increment(ref connected);
+
+        Assert.False(await Task.Run(device.Connect).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => device.Ready && Volatile.Read(ref connected) == 1,
+            TimeSpan.FromSeconds(5)));
+        Assert.Equal(3, factory.Created.Count);
+        Assert.Equal(1, failed.CloseCalls);
+        Assert.Equal(1, failed.DisposeCalls);
+        Assert.Equal(0, failed.DataReceivedSubscriptions);
+        Assert.Equal(0, failed.PinChangedSubscriptions);
+        Assert.True(recovered.IsOpen);
+        Assert.Equal(2, device.RecoveryAttempts);
+        Assert.Equal(1, device.Telemetry.SuccessfulRecoveries);
+    }
+
     [Fact]
     public async Task Connect_while_connecting_reports_error_and_rejects_without_starting_another_acquisition()
     {

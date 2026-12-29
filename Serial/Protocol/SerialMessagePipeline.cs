@@ -23,7 +23,7 @@ internal sealed class SerialMessagePipeline : IDisposable
         Action<ReadOnlyMemory<byte>>? bytesAcquired = null,
         Action<DecodedMessage>? messageDecoded = null,
         int acquisitionBufferSize = 4096)
-        : this(transport, decoder, messageReceived, () => silenceInterval, receiveError, consumerError, bytesAcquired, messageDecoded, acquisitionBufferSize)
+        : this(transport, decoder, messageReceived, ReceivePump.FixedSilenceInterval(silenceInterval), receiveError, consumerError, bytesAcquired, messageDecoded, acquisitionBufferSize)
     {
     }
 
@@ -44,15 +44,23 @@ internal sealed class SerialMessagePipeline : IDisposable
         ArgumentNullException.ThrowIfNull(silenceInterval);
 
         dispatch = new MessageDispatchQueue(decoder, messageReceived, consumerError, messageDecoded);
-        acquirer = new SerialReceiveAcquirer(
-            transport,
-            bytes => dispatch.ConsumeAcquired(bytes, bytesAcquired),
-            acquisitionBufferSize);
-        receivePump = new ReceivePump(
-            () => acquirer.DrainAvailable(),
-            dispatch.SilenceElapsed,
-            silenceInterval,
-            receiveError);
+        try
+        {
+            acquirer = new SerialReceiveAcquirer(
+                transport,
+                bytes => dispatch.ConsumeAcquired(bytes, bytesAcquired),
+                acquisitionBufferSize);
+            receivePump = new ReceivePump(
+                () => acquirer.DrainAvailable(),
+                dispatch.SilenceElapsed,
+                silenceInterval,
+                receiveError);
+        }
+        catch
+        {
+            dispatch.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Production receive pipeline using the session status-returning I/O API.</summary>
@@ -65,21 +73,32 @@ internal sealed class SerialMessagePipeline : IDisposable
         Action<Exception>? consumerError = null,
         Action<ReadOnlyMemory<byte>>? bytesAcquired = null,
         Action<DecodedMessage>? messageDecoded = null,
-        int acquisitionBufferSize = 4096)
+        int acquisitionBufferSize = 4096,
+        Action<Thread>? beforeWorkerStart = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(decoder);
         ArgumentNullException.ThrowIfNull(messageReceived);
         ArgumentNullException.ThrowIfNull(silenceInterval);
-        dispatch = new MessageDispatchQueue(decoder, messageReceived, consumerError, messageDecoded, session.QuarantineSignal, session.Quarantine);
-        acquirer = new SerialReceiveAcquirer(session,
-            bytes => dispatch.ConsumeAcquired(bytes, bytesAcquired), acquisitionBufferSize);
-        receivePump = new ReceivePump(
-            () => acquirer.DrainAvailable(),
-            dispatch.SilenceElapsed,
-            silenceInterval,
-            receiveError,
-            session.QuarantineSignal);
+        dispatch = new MessageDispatchQueue(decoder, messageReceived, consumerError, messageDecoded,
+            session.QuarantineSignal, session.Quarantine, beforeWorkerStart);
+        try
+        {
+            acquirer = new SerialReceiveAcquirer(session,
+                bytes => dispatch.ConsumeAcquired(bytes, bytesAcquired), acquisitionBufferSize);
+            receivePump = new ReceivePump(
+                () => acquirer.DrainAvailable(),
+                dispatch.SilenceElapsed,
+                silenceInterval,
+                receiveError,
+                session.QuarantineSignal,
+                beforeWorkerStart);
+        }
+        catch
+        {
+            dispatch.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Signals transport receive activity without performing receive work on the notification path.</summary>

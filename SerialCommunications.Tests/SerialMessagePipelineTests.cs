@@ -6,6 +6,14 @@ namespace SerialCommunications.Tests;
 public sealed class SerialMessagePipelineTests
 {
     [Fact]
+    public void Invalid_fixed_silence_interval_is_rejected_during_construction()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new SerialMessagePipeline(new FakeSerialTransport(), SerialProtocolSettings.None().CreateMessageDecoder(),
+                _ => { }, TimeSpan.Zero));
+    }
+
+    [Fact]
     public void Transport_notification_flows_through_acquisition_decoding_and_dispatch()
     {
         var transport = new FakeSerialTransport();

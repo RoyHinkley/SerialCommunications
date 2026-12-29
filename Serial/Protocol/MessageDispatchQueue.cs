@@ -18,7 +18,7 @@ internal sealed class MessageDispatchQueue : IDisposable
     private readonly Action<DecodedMessage>? decoded;
     private readonly Action<Exception>? consumerError;
     private readonly ConcurrentQueue<DecodedMessage> queue = new();
-    private readonly AutoResetEvent signal = new(false);
+    private readonly AutoResetEvent signal;
     private readonly Thread worker;
     private readonly WaitHandle? quarantineSignal;
     private readonly Action<string>? quarantine;
@@ -31,7 +31,8 @@ internal sealed class MessageDispatchQueue : IDisposable
         Action<Exception>? consumerError = null,
         Action<DecodedMessage>? decoded = null,
         WaitHandle? quarantineSignal = null,
-        Action<string>? quarantine = null)
+        Action<string>? quarantine = null,
+        Action<Thread>? beforeWorkerStart = null)
     {
         this.decoder = decoder ?? throw new ArgumentNullException(nameof(decoder));
         this.consumer = consumer ?? throw new ArgumentNullException(nameof(consumer));
@@ -39,8 +40,18 @@ internal sealed class MessageDispatchQueue : IDisposable
         this.decoded = decoded;
         this.quarantineSignal = quarantineSignal;
         this.quarantine = quarantine;
-        worker = new Thread(Dispatch) { Name = "serial message dispatch", IsBackground = true };
-        worker.Start();
+        signal = new(false);
+        try
+        {
+            worker = new Thread(Dispatch) { Name = "serial message dispatch", IsBackground = true };
+            beforeWorkerStart?.Invoke(worker);
+            worker.Start();
+        }
+        catch
+        {
+            signal.Dispose(); // No worker started to take ownership of the handle.
+            throw;
+        }
     }
 
     public void Consume(ReadOnlySpan<byte> bytes)
