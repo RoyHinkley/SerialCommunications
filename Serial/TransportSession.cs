@@ -145,9 +145,11 @@ internal sealed class TransportSession
             slot.Dispose(); requested.Dispose(); completed.Dispose();
         }
 
-        public OperationResult Invoke<T>(string name, TimeSpan timeout, Func<ISerialTransport, T> operation, out T value)
+        public OperationResult Invoke<T>(string name, TimeSpan timeout, Func<ISerialTransport, T> operation, out T value,
+            out Exception? operationFailure)
         {
             value = default!;
+            operationFailure = null;
             lock (owner.gate)
             {
                 var status = owner.MediationStatus;
@@ -195,7 +197,7 @@ internal sealed class TransportSession
                     if (status != OperationResult.Succeeded) return status;
                     if (failure is not null)
                     {
-                        owner.LastFailure = failure;
+                        owner.LastFailure = operationFailure = failure;
                         return OperationResult.Failed;
                     }
                     value = result;
@@ -272,9 +274,14 @@ internal sealed class TransportSession
         return OperationResult.TimedOut;
     }
 
-    private OperationResult Query<T>(Lane kind, string name, TimeSpan timeout, Func<ISerialTransport, T> query, out T value)
+    private OperationResult Query<T>(Lane kind, string name, TimeSpan timeout, Func<ISerialTransport, T> query, out T value) =>
+        Query(kind, name, timeout, query, out value, out _);
+
+    private OperationResult Query<T>(Lane kind, string name, TimeSpan timeout, Func<ISerialTransport, T> query, out T value,
+        out Exception? operationFailure)
     {
         value = default!;
+        operationFailure = null;
         MediationLane lane;
         lock (gate)
         {
@@ -291,11 +298,11 @@ internal sealed class TransportSession
             }
             catch (Exception e)
             {
-                LastFailure = e;
+                LastFailure = operationFailure = e;
                 return OperationResult.Failed;
             }
         }
-        return lane.Invoke(name, timeout, query, out value);
+        return lane.Invoke(name, timeout, query, out value, out operationFailure);
     }
 
     private OperationResult Control<T>(string name, Func<ISerialTransport, T> query, out T value) =>
@@ -333,13 +340,18 @@ internal sealed class TransportSession
         return status;
     }
 
-    public OperationResult WriteBytes(byte[] buffer, int offset, int count)
+    public OperationResult WriteBytes(byte[] buffer, int offset, int count) =>
+        WriteBytes(buffer, offset, count, out _);
+
+    // Return the exception for this invocation rather than relying on LastFailure, which another lane can overwrite.
+    public OperationResult WriteBytes(byte[] buffer, int offset, int count, out Exception? operationFailure)
     {
+        operationFailure = null;
         var status = MediationStatus;
         if (status != OperationResult.Succeeded) return status;
         var snapshot = buffer.AsSpan(offset, count).ToArray();
         return Query(Lane.Transmit, "write", mediationTimeouts.Write,
-            p => { p.Write(snapshot, 0, snapshot.Length); return true; }, out _);
+            p => { p.Write(snapshot, 0, snapshot.Length); return true; }, out _, out operationFailure);
     }
 
     // Native pin notifications are observations, not invitations to query the transport recursively.

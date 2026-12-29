@@ -513,11 +513,13 @@ public sealed class TransportSessionTests
         var session = CreateMediationSession(transport, TimeSpan.FromSeconds(1));
         Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
         transport.WriteException = new TimeoutException("ordinary serial write timeout");
-        Assert.Equal(TransportSession.OperationResult.Failed, session.WriteBytes([0x41], 0, 1));
-        Assert.IsType<TimeoutException>(session.LastFailure);
+        Assert.Equal(TransportSession.OperationResult.Failed, session.WriteBytes([0x41], 0, 1, out var failure));
+        Assert.IsType<TimeoutException>(failure);
+        Assert.Same(failure, session.LastFailure);
         Assert.False(session.IsQuarantined);
         transport.WriteException = null;
-        Assert.Equal(TransportSession.OperationResult.Succeeded, session.WriteBytes([0x42], 0, 1));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.WriteBytes([0x42], 0, 1, out var nextFailure));
+        Assert.Null(nextFailure);
         Assert.Equal(TransportSession.OperationResult.Succeeded, session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
     }
 

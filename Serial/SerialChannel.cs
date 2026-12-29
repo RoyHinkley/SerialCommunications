@@ -345,7 +345,9 @@ public sealed class SerialChannel : IDisposable
 
     /// <summary>Queues one payload P for transmission using the protocol snapshot active when the transmit worker accepts it.</summary>
     /// <returns>True if this command was admitted to the captured, ready transmit session; false for an empty payload or if that session is unavailable or has stopped.</returns>
-    /// <remarks>Admission is not proof of delivery. Outstanding commands are abandoned on retirement, not carried over to a replacement session.</remarks>
+    /// <remarks>Admission is not proof of delivery. A returned write failure abandons the entire command without retry and reports an error;
+    /// delivery may be partial or otherwise indeterminate. Later queued commands may proceed in a healthy session. Outstanding commands
+    /// are abandoned on retirement, not carried over to a replacement session. Any retry policy belongs to the consumer.</remarks>
     public bool Command(ReadOnlySpan<byte> command)
     {
         ThrowIfDisposed();
@@ -641,6 +643,7 @@ public sealed class SerialChannel : IDisposable
     }
 
     /// <summary>Waits for transmit work in the current session to become idle, stop, or be quarantined.</summary>
+    /// <remarks>Idle does not imply successful transmission; failed commands are abandoned and reported asynchronously through <see cref="Error"/>.</remarks>
     public void WaitForIdle()
     {
         ThrowIfDisposed();
@@ -924,81 +927,48 @@ public sealed class SerialChannel : IDisposable
     private static bool JoinWorker(Thread? thread, TimeSpan timeout) =>
         thread is null || thread == Thread.CurrentThread || !thread.IsAlive || thread.Join(timeout);
 
+    private static bool CanTransmit(TxSession session) =>
+        session.Active && !session.Transport.IsQuarantined;
+
     private void Transmit(TxSession session)
     {
         ReportTrace("starting Transmit thread.", TraceFlags.Detail);
         try
         {
-            byte[] tx = [];
-            var offset = 0;
-            var millisecondsBetweenMessages = -1;
-            var millisecondsBetweenBytes = -1;
             session.Stopwatch.Restart();
             WaitHandle[] idleWaits = [session.Transport.QuarantineSignal, session.Signal, session.StopSignal];
             WaitHandle[] pacingWaits = [session.Transport.QuarantineSignal, session.StopSignal];
-            while (session.Active && !session.Transport.IsQuarantined)
+            while (CanTransmit(session))
             {
-                if (offset < tx.Length)
+                if (session.TakeNext() is not { } command)
                 {
-                    try
+                    WaitHandle.WaitAny(idleWaits);
+                    continue;
+                }
+
+                // Exactly one terminal accounting action for every command taken from this queue,
+                // including ordinary write failure, a stop during pacing, and quarantine.
+                try
+                {
+                    var millisecondsBetweenMessages = MillisecondsBetweenMessages;
+                    var millisecondsBetweenBytes = MillisecondsBetweenBytes;
+                    var wire = session.ProtocolSettings.EncodeFrame(command);
+                    if (TransmitFrame(session, wire, millisecondsBetweenMessages, millisecondsBetweenBytes, pacingWaits) &&
+                        CanTransmit(session))
                     {
-                        if (millisecondsBetweenBytes < 0)
-                        {
-                            if (session.Stopwatch.Elapsed.TotalMilliseconds >= millisecondsBetweenMessages)
-                            {
-                                var status = session.Transport.WriteBytes(tx, 0, tx.Length);
-                                if (status != TransportSession.OperationResult.Succeeded)
-                                {
-                                    if (!session.Active || session.Transport.IsQuarantined) break;
-                                    throw new IOException($"transmit operation {status}: {session.Transport.LastFailure?.Message}");
-                                }
-                                if (!session.Active || session.Transport.IsQuarantined) break;
-                                session.Stopwatch.Restart(); offset = tx.Length;
-                                CompleteTransmission(session, tx);
-                            }
-                            else WaitHandle.WaitAny(pacingWaits, 1);
-                        }
-                        else if (session.Stopwatch.Elapsed.TotalMilliseconds >= millisecondsBetweenBytes)
-                        {
-                            ReportTrace($"Transmit byte ({session.Stopwatch.Elapsed.TotalMilliseconds:0} ms since last): {tx[offset]:X2}", TraceFlags.Detail);
-                            var status = session.Transport.WriteBytes(tx, offset, 1);
-                            if (status != TransportSession.OperationResult.Succeeded)
-                            {
-                                if (!session.Active || session.Transport.IsQuarantined) break;
-                                throw new IOException($"transmit operation {status}: {session.Transport.LastFailure?.Message}");
-                            }
-                            offset++;
-                            if (!session.Active || session.Transport.IsQuarantined) break;
-                            session.Stopwatch.Restart();
-                            if (offset == tx.Length)
-                            {
-                                CompleteTransmission(session, tx);
-                            }
-                        }
-                        else WaitHandle.WaitAny(pacingWaits, 1);
-                    }
-                    catch (Exception e)
-                    {
-                        if (!session.Active) break;
-                        ReportError($"transmit exception: {e}");
-                        WaitHandle.WaitAny(pacingWaits, Math.Max(20, millisecondsBetweenMessages));
+                        Telemetry.RecordMessageTransmitted();
+                        ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(wire)}");
                     }
                 }
-                else
+                catch (Exception e)
                 {
-                    if (session.TakeNext() is { } command)
-                    {
-                        millisecondsBetweenMessages = MillisecondsBetweenMessages;
-                        millisecondsBetweenBytes = MillisecondsBetweenBytes;
-                        offset = 0;
-                        var settings = session.ProtocolSettings;
-                        tx = settings.EncodeFrame(command);
-                    }
-                    else WaitHandle.WaitAny(idleWaits);
+                    if (CanTransmit(session))
+                        ReportError($"transmit exception: command abandoned without retry; delivery is indeterminate. {e}");
                 }
+                finally { session.CompleteCommand(); }
             }
         }
-        catch (Exception e) { if (session.Active) ReportError($"fatal Transmit exception: {e}"); }
+        catch (Exception e) { if (CanTransmit(session)) ReportError($"fatal Transmit exception: {e}"); }
         finally
         {
             session.Dispose();
@@ -1006,14 +976,39 @@ public sealed class SerialChannel : IDisposable
         }
     }
 
-    private void CompleteTransmission(TxSession session, byte[] wire)
+    private bool TransmitFrame(TxSession session, byte[] wire, int messageInterval, int byteInterval, WaitHandle[] pacingWaits)
     {
-        try
+        if (byteInterval < 0)
+            return WaitForTransmitPacing(session, messageInterval, pacingWaits) &&
+                WriteOnce(session, wire, 0, wire.Length);
+
+        for (var offset = 0; offset < wire.Length; offset++)
         {
-            Telemetry.RecordMessageTransmitted();
-            ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(wire)}");
+            if (!WaitForTransmitPacing(session, byteInterval, pacingWaits)) return false;
+            ReportTrace($"Transmit byte attempt ({session.Stopwatch.Elapsed.TotalMilliseconds:0} ms since last): {wire[offset]:X2}", TraceFlags.Detail);
+            if (!WriteOnce(session, wire, offset, 1)) return false;
         }
-        finally { session.CompleteCommand(); }
+        return true;
+    }
+
+    private static bool WaitForTransmitPacing(TxSession session, int interval, WaitHandle[] pacingWaits)
+    {
+        while (CanTransmit(session) && session.Stopwatch.Elapsed.TotalMilliseconds < interval)
+            if (WaitHandle.WaitAny(pacingWaits, 1) != WaitHandle.WaitTimeout) return false;
+        return CanTransmit(session);
+    }
+
+    private static bool WriteOnce(TxSession session, byte[] wire, int offset, int count)
+    {
+        if (!CanTransmit(session)) return false;
+        var status = session.Transport.WriteBytes(wire, offset, count, out var failure);
+        // A failed operation may have transmitted bytes. Apply the configured pacing to the
+        // next command from the return of this attempt, just as after a successful write.
+        session.Stopwatch.Restart();
+        if (!CanTransmit(session)) return false; // Quarantine has its own diagnostic.
+        if (status != TransportSession.OperationResult.Succeeded)
+            throw new IOException($"transport write returned {status} at byte offset {offset} of {wire.Length}.", failure);
+        return true;
     }
 
     private bool IsCurrentReceive(TransportSession current) =>

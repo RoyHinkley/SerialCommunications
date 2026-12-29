@@ -261,7 +261,7 @@ public sealed class SerialChannelSemanticsTests
     }
 
     [Fact]
-    public void Failed_write_is_neither_counted_nor_reported_as_transmitted()
+    public async Task Persistently_failed_writes_finish_without_retry_or_success_telemetry()
     {
         var factory = new FakeSerialTransportFactory();
         var transport = factory.Enqueue();
@@ -274,10 +274,94 @@ public sealed class SerialChannelSemanticsTests
         Assert.True(channel.Connect());
 
         Assert.True(channel.Command(new byte[] { 0x41, 0x42 }));
-        Assert.True(SpinWait.SpinUntil(() => errors.Any(entry => entry.Contains("transmit exception", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
+        Assert.True(channel.Command(new byte[] { 0x43, 0x44 }));
+        await Task.Run(channel.WaitForIdle).WaitAsync(TimeSpan.FromSeconds(2));
 
+        Assert.Equal(2, transport.WriteCalls);
+        Assert.Empty(transport.Writes);
+        Assert.False(channel.HaveWork);
+        Assert.True(channel.Free);
+        Assert.True(channel.Ready);
         Assert.Equal(0, channel.Telemetry.MessagesTransmitted);
-        Assert.DoesNotContain(traces, entry => entry.Contains("Transmit: 41 42", StringComparison.Ordinal));
+        Assert.True(SpinWait.SpinUntil(() => errors.Count(entry =>
+            entry.Contains("command abandoned without retry", StringComparison.Ordinal)) == 2, TimeSpan.FromSeconds(2)));
+        Assert.All(errors, error => Assert.Contains("write failed", error));
+        Assert.DoesNotContain(traces, entry => entry.Contains("Transmit: ", StringComparison.Ordinal));
+
+        // Any retry is a new, explicit command from the consumer.
+        transport.WriteException = null;
+        Assert.True(channel.Command(new byte[] { 0x41, 0x42 }));
+        await Task.Run(channel.WaitForIdle).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(3, transport.WriteCalls);
+        Assert.Equal(new byte[] { 0x41, 0x42 }, Assert.Single(transport.Writes));
+        Assert.Equal(1, channel.Telemetry.MessagesTransmitted);
+        Assert.Single(factory.Created);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Returned_write_timeout_abandons_failed_frame_and_preserves_later_queued_command(bool bytePaced)
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        var failingWriteEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFailure = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name != "write" || Interlocked.Increment(ref calls) != (bytePaced ? 2 : 1)) return;
+            failingWriteEntered.TrySetResult(true);
+            releaseFailure.Task.GetAwaiter().GetResult();
+            throw new TimeoutException("ordinary serial write timeout");
+        };
+        var deadlines = new TransportSession.MediationTimeouts(
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2));
+        using var channel = new SerialChannel(new SerialPortSettings("TEST"), factory, mediationTimeouts: deadlines)
+        {
+            MillisecondsBetweenBytes = bytePaced ? 0 : -1
+        };
+        var errors = new ConcurrentQueue<string>();
+        var traces = new ConcurrentQueue<string>();
+        channel.Error += errors.Enqueue;
+        channel.Trace += (message, _) => traces.Enqueue(message);
+        Assert.True(channel.Connect());
+
+        try
+        {
+            Assert.True(channel.Command(new byte[] { 0x41, 0x42, 0x43 }));
+            await failingWriteEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.True(channel.Command(new byte[] { 0x51, 0x52 }));
+            Assert.True(channel.HaveWork);
+
+            releaseFailure.TrySetResult(true);
+            await Task.Run(channel.WaitForIdle).WaitAsync(TimeSpan.FromSeconds(2));
+
+            Assert.False(channel.HaveWork);
+            Assert.True(channel.Ready);
+            Assert.Equal(SerialConnectionState.Connected, channel.ConnectionState);
+            Assert.Single(factory.Created);
+            Assert.Equal(1, channel.Telemetry.MessagesTransmitted);
+            Assert.Equal(bytePaced ? 4 : 2, transport.WriteCalls);
+
+            if (bytePaced)
+            {
+                Assert.Collection(transport.Writes,
+                    write => Assert.Equal(new byte[] { 0x41 }, write),
+                    write => Assert.Equal(new byte[] { 0x51 }, write),
+                    write => Assert.Equal(new byte[] { 0x52 }, write));
+            }
+            else Assert.Equal(new byte[] { 0x51, 0x52 }, Assert.Single(transport.Writes));
+
+            Assert.True(SpinWait.SpinUntil(() => traces.Any(entry =>
+                entry.Contains("Transmit: 51 52", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
+            var error = Assert.Single(errors);
+            Assert.Contains("command abandoned without retry", error);
+            Assert.Contains("ordinary serial write timeout", error);
+            Assert.Contains($"byte offset {(bytePaced ? 1 : 0)} of 3", error);
+            Assert.DoesNotContain(traces, entry => entry.Contains("Transmit: 41 42 43", StringComparison.Ordinal));
+        }
+        finally { releaseFailure.TrySetResult(true); }
     }
 
     [Fact]
