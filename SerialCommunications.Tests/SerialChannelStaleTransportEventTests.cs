@@ -26,6 +26,9 @@ public sealed class SerialChannelStaleTransportEventTests
             () => factory.Created.Count >= 2 && device.ConnectionState == SerialConnectionState.Connected,
             TimeSpan.FromSeconds(2)));
 
+        // Let the replacement's initial empty-buffer probe finish before adding
+        // bytes that should be discoverable only by a new receive notification.
+        Assert.True(SpinWait.SpinUntil(() => replacement.BytesToReadQueries > 0, TimeSpan.FromSeconds(2)));
         var notificationsBefore = device.Telemetry.ReceiveNotifications;
         replacement.EnqueueReceived(0x51, 0x52);
         delayedOldNotification();
@@ -62,6 +65,8 @@ public sealed class SerialChannelStaleTransportEventTests
         Assert.True(SpinWait.SpinUntil(
             () => factory.Created.Count >= 2 && device.ConnectionState == SerialConnectionState.Connected,
             TimeSpan.FromSeconds(2)));
+        // Connected state can precede asynchronous initial signal delivery.
+        Assert.True(SpinWait.SpinUntil(() => { lock (sync) return signals.Any(s => s.Cts); }, TimeSpan.FromSeconds(2)));
         lock (sync) signals.Clear();
 
         delayedOldNotification();
@@ -111,6 +116,7 @@ public sealed class SerialChannelStaleTransportEventTests
         device.SignalsChanged += _ => Interlocked.Increment(ref signals);
 
         Assert.True(device.Connect());
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref signals) == 1, TimeSpan.FromSeconds(2)));
         var delayedNotification = transport.CapturePinChangedNotification();
         Interlocked.Exchange(ref signals, 0);
 

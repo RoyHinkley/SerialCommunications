@@ -75,7 +75,21 @@ internal sealed class FakeSerialTransport : ISerialTransport
     private volatile bool isAvailable = true, isOpen, rtsEnable, dtrEnable, ctsHolding, dsrHolding, cdHolding;
     public bool IsAvailable { get { BeforeMediationOperation?.Invoke("availability"); return isAvailable; } set => isAvailable = value; }
     public bool IsOpen { get { BeforeMediationOperation?.Invoke("open state"); return isOpen; } private set => isOpen = value; }
-    public int BytesToRead { get { BeforeMediationOperation?.Invoke("bytes available"); lock (receiveSync) return receiveBytes.Count; } }
+    private int bytesToReadQueries;
+    public int BytesToReadQueries => Volatile.Read(ref bytesToReadQueries);
+    public int BytesToRead
+    {
+        get
+        {
+            BeforeMediationOperation?.Invoke("bytes available");
+            lock (receiveSync)
+            {
+                var count = receiveBytes.Count;
+                Interlocked.Increment(ref bytesToReadQueries);
+                return count;
+            }
+        }
+    }
     public IReadOnlyList<byte[]> Writes { get { lock (writeSync) return writes.Select(w => w.ToArray()).ToArray(); } }
     public bool RtsEnable { get { BeforeMediationOperation?.Invoke("RTS state"); return rtsEnable; } set { BeforeMediationOperation?.Invoke("set RTS"); rtsEnable = value; } }
     public bool DtrEnable { get { BeforeMediationOperation?.Invoke("DTR state"); return dtrEnable; } set { BeforeMediationOperation?.Invoke("set DTR"); dtrEnable = value; } }

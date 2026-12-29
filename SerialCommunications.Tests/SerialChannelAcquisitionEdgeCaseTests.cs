@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using SerialCommunications.Serial;
+using SerialCommunications.Serial.Protocol;
 
 namespace SerialCommunications.Tests;
 
@@ -7,6 +8,36 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
 {
     private static SerialPortSettings Settings(string portName = "TEST", int baudRate = 115200) => new(portName, baudRate);
     private static SerialRecoveryPolicy FastRecovery() => new(TimeSpan.FromMilliseconds(20));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Bytes_buffered_before_publication_are_drained_without_another_notification(bool notify)
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        using var device = new SerialChannel(Settings(), factory);
+        Assert.True(device.StageProtocolSettings(SerialProtocolSettings.None(FrameLayout.PE, end: [0x03])));
+        var received = new TaskCompletionSource<ReceivedData>(TaskCreationOptions.RunContinuationsAsynchronously);
+        device.DataReceived += data => received.TrySetResult(data);
+
+        // The first open-state query occurs after the initial discard, but before
+        // the candidate and its receive pipeline are published.
+        var injected = 0;
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name != "open state" || Interlocked.Exchange(ref injected, 1) != 0) return;
+            transport.EnqueueReceived(0x41, 0x03);
+            if (notify) transport.RaiseDataReceived();
+        };
+
+        Assert.True(device.Connect());
+        var message = await received.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(new byte[] { 0x41, 0x03 }, message.WireBytes.ToArray());
+        Assert.Equal(new byte[] { 0x41 }, message.PayloadBytes.ToArray());
+        Assert.True(message.FramingValid);
+        Assert.Equal(0, device.Telemetry.ReceiveNotifications);
+    }
 
     [Theory]
     [InlineData("connection_maintenance", false)]

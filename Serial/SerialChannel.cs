@@ -703,6 +703,10 @@ public sealed class SerialChannel : IDisposable
                     else ReportTrace("connected.");
                     if (initialSignals is { } state) PublishSignalState(state, force: true);
                     Dispatch(Connected, nameof(Connected));
+                    // A notification after the initial discard but before publication cannot
+                    // reach RxDetected. Drain once now even if no further notification arrives.
+                    // This is a work signal, not a transport notification for telemetry.
+                    candidateReceive!.SignalDataAvailable();
                 }
                 else
                 {
