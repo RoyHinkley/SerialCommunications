@@ -321,6 +321,100 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
         Assert.Equal(1, device.Telemetry.SuccessfulRecoveries);
     }
 
+    [Fact]
+    public async Task Default_capacity_allows_one_replacement_then_suspends_until_actual_return()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var first = factory.Enqueue();
+        var second = factory.Enqueue();
+        var third = factory.Enqueue();
+        using var firstGate = new ManualResetEventSlim(false);
+        using var secondGate = new ManualResetEventSlim(false);
+        first.OpenGate = firstGate;
+        second.OpenGate = secondGate;
+        var deadline = TimeSpan.FromSeconds(1);
+        using var device = new SerialChannel(Settings(), factory,
+            new TransportSession.AcquisitionTimeouts(deadline, deadline, deadline, deadline))
+            { RecoveryPolicy = FastRecovery() };
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        device.Error += errors.Enqueue;
+
+        try
+        {
+            Assert.Equal(1, device.MaximumOutstandingAbandonedSessions);
+            Assert.False(await Task.Run(device.Connect).WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(first.OpenEntered.IsSet);
+            Assert.True(second.OpenEntered.Wait(TimeSpan.FromSeconds(3)));
+            Assert.True(SpinWait.SpinUntil(() => errors.Any(e => e.Contains("acquisition suspended")),
+                TimeSpan.FromSeconds(5)));
+            Assert.Equal(SerialConnectionState.Unavailable, device.ConnectionState);
+            Assert.True(device.ConnectionRequested);
+            Assert.False(device.RecoveryActive);
+            Assert.Equal(1, device.RecoveryAttempts);
+            Assert.False(third.OpenEntered.IsSet);
+            Assert.Equal(0, first.DisposeCalls);
+            Assert.Equal(0, second.DisposeCalls);
+
+            // Disconnect/reconnect does not reset accounting or start an extra attempt.
+            Assert.True(await Task.Run(device.Disconnect).WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.False(await Task.Run(device.Connect).WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.True(device.ConnectionRequested);
+            Assert.False(third.OpenEntered.IsSet);
+
+            firstGate.Set();
+            Assert.True(SpinWait.SpinUntil(() => device.ConnectionState == SerialConnectionState.Connected,
+                TimeSpan.FromSeconds(5)));
+            Assert.True(third.IsOpen);
+            Assert.True(device.Ready);
+            Assert.Equal(0, first.DiscardOutCalls);
+            Assert.Equal(0, first.CloseCalls);
+            Assert.Equal(0, first.DisposeCalls);
+            Assert.Equal(0, second.CloseCalls);
+            Assert.Equal(0, second.DisposeCalls);
+        }
+        finally { firstGate.Set(); secondGate.Set(); }
+    }
+
+    [Fact]
+    public async Task Zero_tolerance_waits_for_intentionally_abandoned_acquisition_to_finish()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var abandoned = factory.Enqueue();
+        var replacement = factory.Enqueue();
+        using var gate = new ManualResetEventSlim(false);
+        abandoned.OpenGate = gate;
+        using var device = new SerialChannel(Settings(), factory)
+            { RecoveryPolicy = FastRecovery(), MaximumOutstandingAbandonedSessions = 0 };
+        var connect = Task.Run(device.Connect);
+        try
+        {
+            Assert.True(abandoned.OpenEntered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.True(await Task.Run(device.Disconnect).WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.False(await connect.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.False(await Task.Run(device.Connect).WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.False(replacement.OpenEntered.IsSet);
+            Assert.True(device.ConnectionRequested);
+
+            gate.Set();
+            Assert.True(SpinWait.SpinUntil(() => device.ConnectionState == SerialConnectionState.Connected,
+                TimeSpan.FromSeconds(3)));
+            Assert.Equal(1, abandoned.DisposeCalls);
+            Assert.Equal(0, abandoned.DiscardOutCalls);
+            Assert.True(replacement.IsOpen);
+        }
+        finally { gate.Set(); }
+    }
+
+    [Fact]
+    public void Configuration_sets_capacity_and_negative_values_are_rejected()
+    {
+        var factory = new FakeSerialTransportFactory();
+        using var device = new SerialChannel(new SerialChannelConfiguration(Settings())
+            { MaximumOutstandingAbandonedSessions = 3 }, factory);
+        Assert.Equal(3, device.MaximumOutstandingAbandonedSessions);
+        Assert.Throws<ArgumentOutOfRangeException>(() => device.MaximumOutstandingAbandonedSessions = -1);
+    }
+
     private static CrcOptions TestCrc() => new()
     {
         Polynomial = 0xA001,

@@ -13,17 +13,28 @@ internal sealed class TransportSession
     internal enum Phase { Acquisition, Mediation, Shutdown, Closed }
     internal enum OperationResult { Succeeded, Rejected, Failed, TimedOut, Quarantined }
 
+    // Independent deadlines, distinct from ordinary serial read/write timeouts.
+    internal sealed record AcquisitionTimeouts(TimeSpan Create, TimeSpan Subscribe, TimeSpan Open, TimeSpan Discard)
+    {
+        internal static AcquisitionTimeouts Default { get; } = new(
+            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1));
+    }
+
     // This gate protects admission and ownership only. Never invoke transport or consumer code under it.
     private readonly object gate = new();
     private readonly ManualResetEvent drained = new(true);
     private readonly ManualResetEvent quarantineSignal = new(false);
     private readonly ISerialTransportFactory factory;
     private readonly SerialPortSettings settings;
+    private readonly AcquisitionTimeouts acquisitionTimeouts;
     private ISerialTransport? transport;
     private int phase = (int)Phase.Acquisition;
     private int quarantined;
     private int inFlight;
     private bool acquisitionStarted;
+    private int acquisitionAbandoned;
+    private bool retirementFinished;
     private bool dataSubscribed;
     private bool pinSubscribed;
 
@@ -31,10 +42,12 @@ internal sealed class TransportSession
     public event SerialDataReceivedEventHandler? DataReceived;
     public event SerialPinChangedEventHandler? PinChanged;
 
-    public TransportSession(ISerialTransportFactory factory, SerialPortSettings settings)
+    public TransportSession(ISerialTransportFactory factory, SerialPortSettings settings,
+        AcquisitionTimeouts? acquisitionTimeouts = null)
     {
         this.factory = factory ?? throw new ArgumentNullException(nameof(factory));
         this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        this.acquisitionTimeouts = acquisitionTimeouts ?? AcquisitionTimeouts.Default;
     }
 
     public Phase CurrentPhase => (Phase)Volatile.Read(ref phase);
@@ -43,6 +56,18 @@ internal sealed class TransportSession
     public WaitHandle QuarantineSignal => quarantineSignal;
     /// <summary>The most recent underlying operation exception, if any.</summary>
     public Exception? LastFailure { get; private set; }
+
+    // The channel retains a retired session's capacity reservation until its retirement coordinator
+    // has finished and every actually admitted transport operation has returned.
+    public bool RetirementComplete
+    {
+        get { lock (gate) return retirementFinished && inFlight == 0; }
+    }
+
+    public void FinishRetirement()
+    {
+        lock (gate) retirementFinished = true;
+    }
 
     // The caller holds gate. A reservation captures ownership until the actual call returns,
     // not merely until a caller or shutdown waiter stops waiting.
@@ -143,9 +168,54 @@ internal sealed class TransportSession
 
     private OperationResult AcquisitionStatus =>
         IsQuarantined ? OperationResult.Quarantined :
-        CurrentPhase == Phase.Acquisition ? OperationResult.Succeeded : OperationResult.Rejected;
+        CurrentPhase == Phase.Acquisition && Volatile.Read(ref acquisitionAbandoned) == 0
+            ? OperationResult.Succeeded : OperationResult.Rejected;
 
-    /// <summary>Acquires a fresh transport once, on the caller's acquisition worker.</summary>
+    /// <summary>Stops further acquisition stages, without quarantining an outstanding operation.</summary>
+    public void AbandonAcquisition()
+    {
+        lock (gate) Volatile.Write(ref acquisitionAbandoned, 1);
+    }
+
+    // The calling coordinator waits, but the executing worker alone releases its admission.
+    // If the worker has not been admitted when quarantine/abandonment occurs, it skips the call.
+    private ExternalCallGuard.Result GuardCall(Action operation, TimeSpan timeout, string name,
+        Func<bool> mayAdmit)
+    {
+        return ExternalCallGuard.Execute(() =>
+        {
+            lock (gate)
+            {
+                if (IsQuarantined || !mayAdmit()) return;
+                Admit();
+            }
+            try { operation(); }
+            finally { Complete(); }
+        }, timeout, $"serial_transport_{name}", quarantineSignal);
+    }
+
+    private OperationResult AcquireStep(string name, TimeSpan timeout, Action operation)
+    {
+        var status = AcquisitionStatus;
+        if (status != OperationResult.Succeeded) return status;
+        var result = GuardCall(operation, timeout, name,
+            () => AcquisitionStatus == OperationResult.Succeeded);
+        if (result.Status == ExternalCallGuard.Outcome.TimedOut)
+        {
+            Quarantine($"transport acquisition timed out during {name}; OS handle release is unconfirmed.");
+            return OperationResult.TimedOut;
+        }
+        if (IsQuarantined || result.Status == ExternalCallGuard.Outcome.Quarantined)
+            return OperationResult.Quarantined;
+        if (result.Status == ExternalCallGuard.Outcome.Faulted)
+        {
+            LastFailure = result.Exception;
+            return AcquisitionStatus == OperationResult.Succeeded ? OperationResult.Failed : AcquisitionStatus;
+        }
+        return AcquisitionStatus;
+    }
+
+    /// <summary>Acquires a fresh transport once, with an independent deadline for each external stage.</summary>
     public OperationResult Acquire()
     {
         lock (gate)
@@ -154,31 +224,45 @@ internal sealed class TransportSession
             if (status != OperationResult.Succeeded) return status;
             if (acquisitionStarted) return OperationResult.Rejected;
             acquisitionStarted = true;
-            Admit();
+            Admit(); // Reserve the acquisition sequence until the coordinator returns.
         }
         try
         {
-            var created = factory.Create(settings);
-            lock (gate)
+            ISerialTransport? created = null;
+            var result = AcquireStep("create", acquisitionTimeouts.Create, () =>
             {
-                if (IsQuarantined) return OperationResult.Quarantined;
-                transport = created;
-            }
+                created = factory.Create(settings) ?? throw new InvalidOperationException("Transport factory returned null.");
+                lock (gate)
+                {
+                    // After ordinary abandonment the transport still belongs to this session for
+                    // orderly release. After quarantine the returned object must not be used.
+                    if (!IsQuarantined) transport = created;
+                }
+            });
+            if (result != OperationResult.Succeeded) return result;
+            var candidate = created!;
 
-            // The acquisition reservation prevents release until this sequence returns.
-            // Check the phase before each subsequent external operation.
-            if (AcquisitionStatus != OperationResult.Succeeded) return AcquisitionStatus;
-            created.DataReceived += ForwardDataReceived;
-            dataSubscribed = true;
-            if (AcquisitionStatus != OperationResult.Succeeded) return AcquisitionStatus;
-            created.PinChanged += ForwardPinChanged;
-            pinSubscribed = true;
-            if (AcquisitionStatus != OperationResult.Succeeded) return AcquisitionStatus;
-            created.Open();
-            if (AcquisitionStatus != OperationResult.Succeeded) return AcquisitionStatus;
-            created.DiscardOutBuffer();
-            if (AcquisitionStatus != OperationResult.Succeeded) return AcquisitionStatus;
-            created.DiscardInBuffer();
+            result = AcquireStep("subscribe_data", acquisitionTimeouts.Subscribe, () =>
+            {
+                candidate.DataReceived += ForwardDataReceived;
+                dataSubscribed = true;
+            });
+            if (result != OperationResult.Succeeded) return result;
+
+            result = AcquireStep("subscribe_pin", acquisitionTimeouts.Subscribe, () =>
+            {
+                candidate.PinChanged += ForwardPinChanged;
+                pinSubscribed = true;
+            });
+            if (result != OperationResult.Succeeded) return result;
+
+            result = AcquireStep("open", acquisitionTimeouts.Open, candidate.Open);
+            if (result != OperationResult.Succeeded) return result;
+            result = AcquireStep("discard_out", acquisitionTimeouts.Discard, candidate.DiscardOutBuffer);
+            if (result != OperationResult.Succeeded) return result;
+            result = AcquireStep("discard_in", acquisitionTimeouts.Discard, candidate.DiscardInBuffer);
+            if (result != OperationResult.Succeeded) return result;
+
             lock (gate)
             {
                 var status = AcquisitionStatus;
@@ -246,11 +330,7 @@ internal sealed class TransportSession
             if (IsQuarantined) return OperationResult.Quarantined;
             var remaining = Remaining();
             if (remaining <= TimeSpan.Zero) return Timeout(name);
-            var result = ExternalCallGuard.Execute(() =>
-            {
-                // A delayed worker must not start a new call after quarantine.
-                if (!IsQuarantined) operation();
-            }, remaining, $"serial_transport_{name}", quarantineSignal);
+            var result = GuardCall(operation, remaining, name, () => CurrentPhase == Phase.Shutdown);
             if (result.Status == ExternalCallGuard.Outcome.TimedOut) return Timeout(name);
             if (IsQuarantined || result.Status == ExternalCallGuard.Outcome.Quarantined)
                 return OperationResult.Quarantined;

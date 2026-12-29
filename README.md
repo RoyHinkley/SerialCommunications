@@ -67,6 +67,8 @@ The library keeps three concepts separate:
 
 A `Connect()` request made while the channel is already connecting or connected is rejected and reported through `Error`. `Disconnect()` deliberately clears connection intent, abandons an in-progress acquisition, and stops recovery. A consumer that intentionally wants to cycle or supersede a connection should explicitly call `Disconnect()` and then `Connect()`.
 
+Acquisition stages have independent quarantine deadlines. An intentionally abandoned acquisition may finish orderly release if its outstanding operation returns before its deadline; a quarantined session is never used for another transport operation. `MaximumOutstandingAbandonedSessions` (default 1) controls how many abandoned sessions with outstanding transport work may coexist when another acquisition begins. A value of 0 requires prior work to return first. If the replacement also hangs, the outstanding count can exceed the configured tolerance by one. Further acquisition is suspended, with connection intent preserved and an error reported, until capacity becomes available; automatic recovery remains subject to the recovery policy. Disconnecting and reconnecting do not reset the count. A late return does not establish that an abandoned OS handle was released.
+
 ## Framing and message checks
 
 `SerialProtocolSettings` defines the wire frame using four symbols: S is a literal start sequence, P is the application payload, E is a literal end sequence, and C is the message check field. Supported layouts are `P`, `PE`, `PC`, `PEC`, `SP`, `SPE`, `SPC`, `SPEC`, and the exceptional legacy ordering `PCE`.

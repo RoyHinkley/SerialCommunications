@@ -41,6 +41,7 @@ internal sealed class FakeSerialTransport : ISerialTransport
     private SerialPinChangedEventHandler? pinChanged;
 
     public SerialPortSettings? Settings { get; set; }
+    public Action<string>? BeforeAcquisitionStage { get; set; }
     public Exception? OpenException { get; set; }
     public Exception? DiscardOutException { get; set; }
     public Exception? DiscardInException { get; set; }
@@ -61,6 +62,8 @@ internal sealed class FakeSerialTransport : ISerialTransport
     public ManualResetEventSlim ReadEntered { get; } = new(false);
     public ManualResetEventSlim? ReadGate { get; set; }
 
+    public int DiscardOutCalls { get; private set; }
+    public int DiscardInCalls { get; private set; }
     public int OpenCalls { get; private set; }
     public int ReadCalls { get; private set; }
     public int WriteCalls { get; private set; }
@@ -80,13 +83,13 @@ internal sealed class FakeSerialTransport : ISerialTransport
 
     public event SerialDataReceivedEventHandler? DataReceived
     {
-        add { dataReceived += value; DataReceivedSubscriptions++; }
+        add { BeforeAcquisitionStage?.Invoke("subscribe_data"); dataReceived += value; DataReceivedSubscriptions++; }
         remove { dataReceived -= value; DataReceivedSubscriptions--; }
     }
 
     public event SerialPinChangedEventHandler? PinChanged
     {
-        add { pinChanged += value; PinChangedSubscriptions++; }
+        add { BeforeAcquisitionStage?.Invoke("subscribe_pin"); pinChanged += value; PinChangedSubscriptions++; }
         remove { pinChanged -= value; PinChangedSubscriptions--; }
     }
 
@@ -124,6 +127,7 @@ internal sealed class FakeSerialTransport : ISerialTransport
     {
         OpenCalls++;
         OpenEntered.Set();
+        BeforeAcquisitionStage?.Invoke("open");
         OpenGate?.Wait();
         if (OpenException is not null) throw OpenException;
         closed.Reset();
@@ -146,11 +150,15 @@ internal sealed class FakeSerialTransport : ISerialTransport
 
     public void DiscardOutBuffer()
     {
+        BeforeAcquisitionStage?.Invoke("discard_out");
+        DiscardOutCalls++;
         if (DiscardOutException is not null) throw DiscardOutException;
     }
 
     public void DiscardInBuffer()
     {
+        BeforeAcquisitionStage?.Invoke("discard_in");
+        DiscardInCalls++;
         if (DiscardInException is not null) throw DiscardInException;
     }
 

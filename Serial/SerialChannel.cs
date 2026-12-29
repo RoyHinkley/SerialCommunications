@@ -44,6 +44,21 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Policy used for automatic reacquisition after transport loss.</summary>
     public SerialRecoveryPolicy RecoveryPolicy { get; set; } = SerialRecoveryPolicy.Default;
 
+    /// <summary>
+    /// Maximum number of outstanding abandoned sessions tolerated when starting another acquisition.
+    /// Default 1; 0 requires all abandoned transport work to return first. If the new session also hangs,
+    /// up to one additional abandoned session may result. Lowering the limit affects future admission only.
+    /// </summary>
+    public int MaximumOutstandingAbandonedSessions
+    {
+        get => Volatile.Read(ref maximumOutstandingAbandonedSessions);
+        set
+        {
+            if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
+            Volatile.Write(ref maximumOutstandingAbandonedSessions, value);
+        }
+    }
+
     /// <summary>Lifetime operational counters for this channel.</summary>
     public SerialChannelTelemetry Telemetry { get; } = new();
 
@@ -78,7 +93,7 @@ public sealed class SerialChannel : IDisposable
     public SerialConnectionState ConnectionState { get; private set; } = SerialConnectionState.Disconnected;
 
     /// <summary>Whether automatic recovery is actively retrying an unavailable requested connection.</summary>
-    public bool RecoveryActive => recoveryActive && ConnectionRequested && ConnectionState == SerialConnectionState.Unavailable;
+    public bool RecoveryActive => recoveryActive && !capacityExhausted && ConnectionRequested && ConnectionState == SerialConnectionState.Unavailable;
 
     /// <summary>Attempts made in the current recovery period; reset when a new period begins.</summary>
     public int RecoveryAttempts { get; private set; }
@@ -119,6 +134,10 @@ public sealed class SerialChannel : IDisposable
 
     private readonly long instanceNumber = Interlocked.Increment(ref instanceCount);
     private readonly ISerialTransportFactory transportFactory;
+    private readonly TransportSession.AcquisitionTimeouts? acquisitionTimeouts;
+    private readonly HashSet<TransportSession> retiredSessions = [];
+    private int maximumOutstandingAbandonedSessions = 1;
+    private volatile bool capacityExhausted;
     private readonly object lifecycleLock = new();
     private readonly object protocolLock = new();
     private TransportSession? port;
@@ -185,10 +204,12 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Creates a channel from a complete reusable configuration snapshot.</summary>
     public SerialChannel(SerialChannelConfiguration configuration) : this(configuration, new SerialPortTransportFactory()) { }
 
-    internal SerialChannel(SerialPortSettings portSettings, ISerialTransportFactory transportFactory)
+    internal SerialChannel(SerialPortSettings portSettings, ISerialTransportFactory transportFactory,
+        TransportSession.AcquisitionTimeouts? acquisitionTimeouts = null)
     {
         PortSettings = portSettings ?? throw new ArgumentNullException(nameof(portSettings));
         this.transportFactory = transportFactory ?? throw new ArgumentNullException(nameof(transportFactory));
+        this.acquisitionTimeouts = acquisitionTimeouts;
     }
     internal SerialChannel(SerialChannelConfiguration configuration, ISerialTransportFactory transportFactory)
         : this((configuration ?? throw new ArgumentNullException(nameof(configuration))).PortSettings, transportFactory)
@@ -197,6 +218,7 @@ public sealed class SerialChannel : IDisposable
         MillisecondsBetweenBytes = configuration.MillisecondsBetweenBytes;
         MaximumMillisecondsSilenceInMessage = configuration.MaximumMillisecondsSilenceInMessage;
         RecoveryPolicy = configuration.RecoveryPolicy;
+        MaximumOutstandingAbandonedSessions = configuration.MaximumOutstandingAbandonedSessions;
         ApplyProtocolSettings(configuration.ProtocolSettings);
     }
 
@@ -245,6 +267,7 @@ public sealed class SerialChannel : IDisposable
     /// A failed initial acquisition leaves connection intent set and automatic recovery may continue. Calls made
     /// while already connecting or connected are rejected, reported through <see cref="Error"/>, and return false.
     /// Call <see cref="Disconnect"/> first to abandon an in-progress acquisition intentionally.
+    /// Returns false without starting a new attempt if outstanding abandoned work exhausts session capacity.
     /// </remarks>
     public bool Connect()
     {
@@ -271,8 +294,35 @@ public sealed class SerialChannel : IDisposable
         return attempt.Published;
     }
 
+    // Called only with lifecycleLock held. Retain retired sessions until both their retirement
+    // coordinator and all admitted transport operations have finished.
+    private void TrackRetired(TransportSession session)
+    {
+        if (disposed) return;
+        retiredSessions.RemoveWhere(s => s.RetirementComplete);
+        retiredSessions.Add(session);
+    }
+
     private AcquisitionAttempt? StartAcquisition(bool recovery)
     {
+        retiredSessions.RemoveWhere(s => s.RetirementComplete);
+        var maximum = MaximumOutstandingAbandonedSessions;
+        if (retiredSessions.Count > maximum)
+        {
+            if (!recovery) BeginRecoveryPeriod();
+            ConnectionState = SerialConnectionState.Unavailable;
+            var report = !capacityExhausted || !recovery;
+            capacityExhausted = true;
+            if (report)
+                ReportError($"acquisition suspended: {retiredSessions.Count} retired sessions with outstanding work exceed the configured tolerance of {maximum}.");
+            return null;
+        }
+        capacityExhausted = false;
+        if (recovery)
+        {
+            RecoveryAttempts++;
+            Telemetry.RecordRecoveryAttempt();
+        }
         ConnectionState = SerialConnectionState.Connecting;
         if (!recovery || repeatedRecoveryFailures < 3)
             ReportTrace(recovery ? "recovery connection attempt..." : "connecting...", recovery ? TraceFlags.Detail : TraceFlags.None);
@@ -285,6 +335,7 @@ public sealed class SerialChannel : IDisposable
         }
         catch (Exception e)
         {
+            acquisitionAttempt = null;
             if (recovery) RecordRecoveryFailure(e); else ReportError($"Connect failed: {e}");
             ConnectionState = SerialConnectionState.Unavailable;
             if (!recovery) BeginRecoveryPeriod();
@@ -294,7 +345,7 @@ public sealed class SerialChannel : IDisposable
 
     private TransportSession CreateTransportSession()
     {
-        var session = new TransportSession(transportFactory, PortSettings);
+        var session = new TransportSession(transportFactory, PortSettings, acquisitionTimeouts);
         session.Quarantined += OnSessionQuarantined;
         return session;
     }
@@ -326,6 +377,8 @@ public sealed class SerialChannel : IDisposable
         {
             var current = ReferenceEquals(acquisitionAttempt, attempt);
             if (current) acquisitionAttempt = null;
+            if (failure is null && attempt.Transport.IsQuarantined)
+                failure = new IOException("transport was quarantined before publication.");
             if (failure is null && current && !attempt.Abandoned && !disposed && ConnectionRequested)
             {
                 port = attempt.Transport;
@@ -347,32 +400,44 @@ public sealed class SerialChannel : IDisposable
                 Dispatch(Connected, nameof(Connected));
                 published = true;
             }
-            else if (failure is not null && current && !attempt.Abandoned && !disposed && ConnectionRequested)
+            else
             {
-                if (attempt.Recovery) RecordRecoveryFailure(failure); else ReportError($"Connect failed: {failure}");
-                ConnectionState = SerialConnectionState.Unavailable;
-                if (!attempt.Recovery) BeginRecoveryPeriod();
+                TrackRetired(attempt.Transport);
+                if (failure is not null && current && !attempt.Abandoned && !disposed && ConnectionRequested)
+                {
+                    if (attempt.Recovery) RecordRecoveryFailure(failure); else ReportError($"Connect failed: {failure}");
+                    ConnectionState = SerialConnectionState.Unavailable;
+                    if (!attempt.Recovery) BeginRecoveryPeriod();
+                }
             }
         }
 
-        if (!published) ReleaseAcquisitionTransport(attempt.Transport);
-        attempt.Complete(published);
+        try
+        {
+            if (!published) ReleaseAcquisitionTransport(attempt.Transport);
+        }
+        finally { attempt.Complete(published); }
     }
 
     private void ReleaseAcquisitionTransport(TransportSession transport)
     {
-        try { transport.DataReceived -= RxDetected; }
-        catch (Exception e) { ReportError($"DataReceived unsubscribe exception: {e}"); }
-        try { transport.PinChanged -= PinChanged; }
-        catch (Exception e) { ReportError($"PinChanged unsubscribe exception: {e}"); }
-        transport.Shutdown(TimeSpan.FromSeconds(5), ReportError);
+        try
+        {
+            transport.DataReceived -= RxDetected;
+            transport.PinChanged -= PinChanged;
+            transport.Shutdown(TimeSpan.FromSeconds(5), ReportError);
+        }
+        finally { transport.FinishRetirement(); }
     }
 
     private void AbandonAcquisition()
     {
         var attempt = acquisitionAttempt;
         acquisitionAttempt = null;
-        attempt?.Abandon();
+        if (attempt is null) return;
+        attempt.Transport.AbandonAcquisition();
+        TrackRetired(attempt.Transport);
+        attempt.Abandon();
     }
 
     /// <summary>Clears connection intent, abandons any acquisition, stops recovery, and releases the current transport.</summary>
@@ -418,6 +483,7 @@ public sealed class SerialChannel : IDisposable
     private Thread? StopConnectionMaintenance()
     {
         recoveryActive = false;
+        capacityExhausted = false;
         recoverySignal.Set();
         var thread = recoveryThread;
         recoveryThread = null;
@@ -448,6 +514,7 @@ public sealed class SerialChannel : IDisposable
                 lock (lifecycleLock)
                 {
                     if (disposed || !ConnectionRequested) break;
+                    retiredSessions.RemoveWhere(s => s.RetirementComplete);
                     if (ConnectionState == SerialConnectionState.Connected)
                     {
                         bool available;
@@ -490,8 +557,6 @@ public sealed class SerialChannel : IDisposable
                         }
                     }
                     catch (Exception e) { ReportError($"recovery policy invalid: {e.Message}"); recoveryActive = false; break; }
-                    RecoveryAttempts++;
-                    Telemetry.RecordRecoveryAttempt();
                     attempt = StartAcquisition(true);
                 }
                 attempt?.Completion.Wait();
@@ -569,8 +634,13 @@ public sealed class SerialChannel : IDisposable
             catch (Exception e) { success = false; ReportError($"DataReceived unsubscribe exception: {e}"); }
             try { p.PinChanged -= PinChanged; }
             catch (Exception e) { success = false; ReportError($"PinChanged unsubscribe exception: {e}"); }
-            if (p.Shutdown(TimeSpan.FromSeconds(5), ReportError) != TransportSession.OperationResult.Succeeded)
-                success = false;
+            TrackRetired(p);
+            try
+            {
+                if (p.Shutdown(TimeSpan.FromSeconds(5), ReportError) != TransportSession.OperationResult.Succeeded)
+                    success = false;
+            }
+            finally { p.FinishRetirement(); }
         }
 
         if (pipeline is not null && !pipeline.WaitForReceiveExit(WorkerJoinTimeout))
@@ -827,7 +897,9 @@ public sealed class SerialChannel : IDisposable
             if (ConnectionState == SerialConnectionState.Connected) Dispatch(Disconnecting, nameof(Disconnecting));
             ConnectionState = SerialConnectionState.Disconnecting;
             StopWorkersAndReleaseTransport(); lastSignalState = null; disposed = true;
-            ConnectionState = SerialConnectionState.Disposed; recoverySignal.Dispose();
+            ConnectionState = SerialConnectionState.Disposed;
+            retiredSessions.Clear(); // No further acquisition is possible on this channel.
+            recoverySignal.Dispose();
         }
     }
 }

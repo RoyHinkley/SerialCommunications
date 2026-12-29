@@ -159,9 +159,12 @@ public sealed class TransportSessionTests
             Assert.True(transport.CloseEntered.IsSet);
             Assert.True(session.IsQuarantined);
             Assert.Equal(0, transport.DisposeCalls);
+            session.FinishRetirement();
+            Assert.False(session.RetirementComplete);
         }
         finally { gate.Set(); }
         Assert.True(transport.CloseExited.Wait(TimeSpan.FromSeconds(2)));
+        Assert.True(SpinWait.SpinUntil(() => session.RetirementComplete, TimeSpan.FromSeconds(2)));
         Assert.False(SpinWait.SpinUntil(() => transport.DisposeCalls != 0, TimeSpan.FromMilliseconds(100)));
         Assert.Equal(TransportSession.OperationResult.Quarantined, session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
     }
@@ -180,4 +183,85 @@ public sealed class TransportSessionTests
         Assert.Equal(1, transport.CloseCalls);
         Assert.Equal(1, transport.DisposeCalls);
     }
+
+    private sealed class StageFactory(FakeSerialTransport transport, Action<string> beforeStage) : ISerialTransportFactory
+    {
+        public ISerialTransport Create(SerialPortSettings settings)
+        {
+            beforeStage("create");
+            return transport;
+        }
+    }
+
+    [Theory]
+    [InlineData("create")]
+    [InlineData("subscribe_data")]
+    [InlineData("subscribe_pin")]
+    [InlineData("open")]
+    [InlineData("discard_out")]
+    [InlineData("discard_in")]
+    public async Task Acquisition_deadline_quarantines_before_any_later_stage(string blockedStage)
+    {
+        using var gate = new ManualResetEventSlim(false);
+        using var entered = new ManualResetEventSlim(false);
+        var calls = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        void BeforeStage(string name)
+        {
+            calls.Enqueue(name);
+            if (name != blockedStage) return;
+            entered.Set();
+            gate.Wait();
+        }
+
+        var transport = new FakeSerialTransport { BeforeAcquisitionStage = BeforeStage };
+        var deadline = TimeSpan.FromSeconds(1);
+        var session = new TransportSession(new StageFactory(transport, BeforeStage), new SerialPortSettings("TEST"),
+            new TransportSession.AcquisitionTimeouts(deadline, deadline, deadline, deadline));
+        string[] stages = ["create", "subscribe_data", "subscribe_pin", "open", "discard_out", "discard_in"];
+        var expected = stages.Take(Array.IndexOf(stages, blockedStage) + 1).ToArray();
+        var acquire = Task.Run(session.Acquire);
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
+            Assert.Equal(TransportSession.OperationResult.TimedOut, await acquire.WaitAsync(TimeSpan.FromSeconds(4)));
+            Assert.True(session.IsQuarantined);
+            Assert.True(session.QuarantineSignal.WaitOne(0));
+            Assert.Equal(expected, calls.ToArray());
+            Assert.Equal(TransportSession.OperationResult.Quarantined,
+                session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
+            session.FinishRetirement();
+            Assert.False(session.RetirementComplete);
+        }
+        finally { gate.Set(); }
+        Assert.True(SpinWait.SpinUntil(() => session.RetirementComplete, TimeSpan.FromSeconds(3)));
+        Assert.Equal(expected, calls.ToArray());
+        Assert.Equal(0, transport.CloseCalls);
+        Assert.Equal(0, transport.DisposeCalls);
+    }
+
+    [Fact]
+    public async Task Intentional_abandonment_stops_acquisition_but_allows_orderly_release()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var transport = new FakeSerialTransport { OpenGate = gate };
+        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"));
+        var acquire = Task.Run(session.Acquire);
+        try
+        {
+            Assert.True(transport.OpenEntered.Wait(TimeSpan.FromSeconds(2)));
+            session.AbandonAcquisition();
+        }
+        finally { gate.Set(); }
+        Assert.Equal(TransportSession.OperationResult.Rejected, await acquire.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.False(session.IsQuarantined);
+        Assert.Equal(0, transport.DiscardOutCalls);
+        Assert.Equal(0, transport.DiscardInCalls);
+        Assert.Equal(TransportSession.OperationResult.Succeeded,
+            session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
+        session.FinishRetirement();
+        Assert.True(session.RetirementComplete);
+        Assert.Equal(1, transport.CloseCalls);
+        Assert.Equal(1, transport.DisposeCalls);
+    }
+
 }

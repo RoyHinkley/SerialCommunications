@@ -31,6 +31,13 @@ public sealed record SerialChannelConfiguration(SerialPortSettings PortSettings)
     /// <summary>Message framing, check calculation, and invalid-message delivery policy.</summary>
     public SerialProtocolSettings ProtocolSettings { get; init; } = SerialProtocolSettings.From(null, false);
 
+    /// <summary>
+    /// Maximum number of outstanding abandoned sessions tolerated before starting a fresh acquisition;
+    /// 0 requires all abandoned transport work to return, and 1 (default) allows one such session.
+    /// If the new session also hangs the number may temporarily exceed this tolerance by one.
+    /// </summary>
+    public int MaximumOutstandingAbandonedSessions { get; init; } = 1;
+
     /// <summary>Policy governing automatic reacquisition after a requested transport becomes unavailable.</summary>
     public SerialRecoveryPolicy RecoveryPolicy { get; init; } = SerialRecoveryPolicy.Default;
 }
