@@ -63,18 +63,37 @@ public sealed class TermCharacterReceiveTests
         }
     }
 
-    [Fact]
-    public void Illegal_end_value_in_payload_is_rejected_and_parser_recovers()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Illegal_end_value_in_payload_is_rejected_and_parser_recovers(bool suppressInvalidMessages)
     {
-        var settings = Pce(TerminatedCrc());
+        var settings = Pce(TerminatedCrc()) with { SuppressInvalidMessages = suppressInvalidMessages };
         var invalid = settings.EncodeFrame(new byte[] { 0x10, End, 0x20, 0x30 });
         var payload = new byte[] { 0x41, 0x42, 0x43 }; var valid = settings.EncodeFrame(payload);
         using var harness = new ReceiveHarness(settings); harness.Feed(invalid.Concat(valid).ToArray());
-        var received = harness.WaitForMessages(2);
-        Assert.False(received[0].CheckValid);
-        Assert.True(received[1].CheckValid);
-        Assert.Equal(payload, received[1].PayloadBytes.ToArray());
-        Assert.Equal(1, harness.CheckFailures);
+
+        // An illegal E in P creates two rejected candidates, not one recognizable
+        // original frame. The first is too short to contain C. Neither may disappear
+        // from delivery when suppression is disabled.
+        var received = harness.WaitForMessages(suppressInvalidMessages ? 1 : 3);
+        Assert.Equal(suppressInvalidMessages ? 1 : 3, received.Count);
+        if (!suppressInvalidMessages)
+        {
+            Assert.Equal(invalid[..2], received[0].WireBytes.ToArray());
+            Assert.False(received[0].FramingValid);
+            Assert.False(received[0].CheckValid);
+            Assert.Empty(received[0].CheckBytes.ToArray());
+            Assert.Equal(invalid[2..], received[1].WireBytes.ToArray());
+            Assert.True(received[1].FramingValid);
+            Assert.False(received[1].CheckValid);
+        }
+
+        Assert.Equal(valid, received[^1].WireBytes.ToArray());
+        Assert.True(received[^1].CheckValid);
+        Assert.Equal(payload, received[^1].PayloadBytes.ToArray());
+        Assert.Equal(3, harness.MessagesReceived);
+        Assert.Equal(2, harness.CheckFailures);
     }
 
     [Fact]
@@ -200,6 +219,7 @@ public sealed class TermCharacterReceiveTests
             device.DataReceived += OnDataReceived; Assert.True(device.Connect());
         }
 
+        public long MessagesReceived => device.Telemetry.MessagesReceived;
         public long CheckFailures => device.Telemetry.CheckFailures;
         public SerialProtocolSettings ProtocolSettings => device.ProtocolSettings;
         public bool StageProtocolSettings(SerialProtocolSettings settings) => device.StageProtocolSettings(settings);

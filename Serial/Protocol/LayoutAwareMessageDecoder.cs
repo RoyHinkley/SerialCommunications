@@ -5,8 +5,8 @@ namespace SerialCommunications.Serial.Protocol;
 /// A non-empty E is an explicit frame boundary; layouts with no E or an empty E complete on receive silence.
 /// <see cref="FrameLayout.PCE"/> additionally uses the configured check to distinguish a non-empty E from an
 /// identical byte sequence occurring within C. Full frame bytes are preserved; only P is exposed as payload.
-/// An explicit-end frame still pending when receive silence expires is emitted as framing-invalid evidence rather
-/// than being retained indefinitely.
+/// An explicit-end frame still pending when receive silence expires, or a recognized candidate without enough
+/// bytes for its required framing/check fields, is emitted as framing-invalid evidence.
 /// </remarks>
 internal sealed class LayoutAwareMessageDecoder : IMessageDecoder
 {
@@ -118,8 +118,17 @@ internal sealed class LayoutAwareMessageDecoder : IMessageDecoder
     private void Emit(int frameLength, Action<DecodedMessage> messageReady)
     {
         var frame = buffer.GetRange(0, frameLength).ToArray();
-        var (payload, valid) = Decode(frame);
-        messageReady(new DecodedMessage(frame, payload, true, valid, settings));
+        var payloadStart = FindPayloadStart(frame);
+        var suffixLength = (LayoutHasEnd ? end.Length : 0) + (settings.HasCheckCode ? settings.CheckCodeSize : 0);
+        // A delimiter or a silence boundary identifies a candidate, not necessarily a
+        // complete frame. Do not describe a partial check as a complete recognized suffix.
+        if (payloadStart < 0 || frame.Length - payloadStart < suffixLength)
+            messageReady(Incomplete(frame, payloadStart));
+        else
+        {
+            var (payload, valid) = Decode(frame, payloadStart);
+            messageReady(new DecodedMessage(frame, payload, true, valid, settings));
+        }
         buffer.RemoveRange(0, frameLength);
         pendingEnd = -1;
         nextEndSearch = 0;
@@ -128,26 +137,24 @@ internal sealed class LayoutAwareMessageDecoder : IMessageDecoder
     private void EmitIncomplete(Action<DecodedMessage> messageReady)
     {
         var frame = buffer.ToArray();
-        var payloadStart = 0;
-        if (LayoutHasStart && start.Length != 0)
-        {
-            var startIndex = FindSequence(frame, start, 0);
-            payloadStart = startIndex < 0 ? frame.Length : startIndex + start.Length;
-        }
-        var payload = frame[payloadStart..];
-        messageReady(new DecodedMessage(frame, payload, false, false, settings));
+        messageReady(Incomplete(frame, FindPayloadStart(frame)));
         Reset();
     }
 
-    private (byte[] Payload, bool Valid) Decode(byte[] frame)
+    private int FindPayloadStart(byte[] frame)
     {
-        var payloadStart = 0;
-        if (LayoutHasStart && start.Length != 0)
-        {
-            var startIndex = FindSequence(frame, start, 0);
-            payloadStart = startIndex < 0 ? frame.Length : startIndex + start.Length;
-        }
+        if (!LayoutHasStart || start.Length == 0) return 0;
+        var startIndex = FindSequence(frame, start, 0);
+        return startIndex < 0 ? -1 : startIndex + start.Length;
+    }
 
+    // Preserve the candidate exactly; without complete framing, only the recognized
+    // leading start can be separated from the remaining, unclassified bytes.
+    private DecodedMessage Incomplete(byte[] frame, int payloadStart) =>
+        new(frame, frame[(payloadStart < 0 ? frame.Length : payloadStart)..], false, false, settings);
+
+    private (byte[] Payload, bool Valid) Decode(byte[] frame, int payloadStart)
+    {
         var endIndex = -1;
         if (LayoutHasEnd)
         {
