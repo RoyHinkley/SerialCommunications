@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO.Ports;
+using System.Threading.Channels;
 using SerialCommunications.Serial.Protocol;
 
 namespace SerialCommunications.Serial;
@@ -22,6 +23,10 @@ public readonly record struct SerialSignalState(bool Rts, bool Cts, bool Dtr, bo
 /// Connection intent, transport availability, and communications health are independent. A requested connection
 /// may temporarily own no transport while automatic recovery is active; malformed messages and failed checks do
 /// not by themselves imply transport loss.
+/// Public notifications are delivered asynchronously. Lifecycle, signal and diagnostic notifications share
+/// one FIFO dispatcher; receive messages use a separate dispatcher. Handlers run serially within each
+/// dispatcher and must return promptly to avoid delaying later notifications or accumulating queued work.
+/// Notification delivery may lag current channel state. No internal communications worker waits for a handler.
 /// </remarks>
 public sealed class SerialChannel : IDisposable
 {
@@ -62,16 +67,16 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Lifetime operational counters for this channel.</summary>
     public SerialChannelTelemetry Telemetry { get; } = new();
 
-    /// <summary>Raised after a transport has been acquired and a communications session is usable.</summary>
+    /// <summary>Reports that a transport was acquired and a communications session became usable.</summary>
     public event EventHandler? Connected;
 
-    /// <summary>Raised when a previously connected session is about to be intentionally released or has become unavailable.</summary>
+    /// <summary>Reports the start of intentional release or loss of a previously connected session.</summary>
     public event EventHandler? Disconnecting;
 
     /// <summary>Raised asynchronously for each framed message admitted by the active invalid-message policy.</summary>
     public event Action<ReceivedData>? DataReceived;
 
-    /// <summary>Raised when the observed modem/control signal state changes; rapidly repeated pin notifications may coalesce before sampling.</summary>
+    /// <summary>Reports a snapshot of changed modem/control signal state; rapidly repeated pin notifications may coalesce before sampling.</summary>
     public event Action<SerialSignalState>? SignalsChanged;
 
     /// <summary>Human-readable operational and diagnostic trace stream.</summary>
@@ -141,6 +146,11 @@ public sealed class SerialChannel : IDisposable
     private volatile bool capacityExhausted;
     private readonly object lifecycleLock = new();
     private readonly object protocolLock = new();
+    private readonly Channel<Action> notifications = Channel.CreateUnbounded<Action>(new UnboundedChannelOptions
+    {
+        SingleReader = true,
+        AllowSynchronousContinuations = false
+    });
     private volatile TransportSession? port;
     private volatile SerialConnectionState connectionState = SerialConnectionState.Disconnected;
     private SerialMessagePipeline? receivePipeline;
@@ -214,6 +224,8 @@ public sealed class SerialChannel : IDisposable
         this.transportFactory = transportFactory ?? throw new ArgumentNullException(nameof(transportFactory));
         this.acquisitionTimeouts = acquisitionTimeouts;
         this.mediationTimeouts = mediationTimeouts;
+        var reader = notifications.Reader;
+        _ = Task.Run(() => DeliverNotifications(reader));
     }
     internal SerialChannel(SerialChannelConfiguration configuration, ISerialTransportFactory transportFactory)
         : this((configuration ?? throw new ArgumentNullException(nameof(configuration))).PortSettings, transportFactory)
@@ -356,8 +368,7 @@ public sealed class SerialChannel : IDisposable
 
     private void OnSessionQuarantined(TransportSession session, string reason)
     {
-        // No consumer code on the quarantine/deadline path. Wake maintenance first, then
-        // deliver the diagnostic independently of the caller that must escape the native hang.
+        // Wake maintenance before queuing the diagnostic. No consumer code runs on this path.
         if (ReferenceEquals(port, session) && ConnectionRequested && !disposed &&
             ConnectionState == SerialConnectionState.Connected)
             try { recoverySignal.Set(); } catch (ObjectDisposedException) { }
@@ -365,11 +376,7 @@ public sealed class SerialChannel : IDisposable
         if (handlers is not null)
         {
             var entry = $"SerialChannel @{session.EndpointName} ERROR: transport session quarantined: {reason}";
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                foreach (Action<string> handler in handlers.GetInvocationList())
-                    try { handler(entry); } catch { }
-            });
+            QueueError(handlers, entry);
         }
     }
 
@@ -902,8 +909,11 @@ public sealed class SerialChannel : IDisposable
         lastSignalState = state;
         ReportTrace($"signals: {state}", TraceFlags.Detail | TraceFlags.Noisy);
         var handlers = SignalsChanged; if (handlers is null) return;
-        foreach (Action<SerialSignalState> handler in handlers.GetInvocationList())
-            try { handler(state); } catch (Exception e) { ReportTrace($"SignalsChanged subscriber exception: {e}", TraceFlags.Detail); }
+        QueueNotification(() =>
+        {
+            foreach (Action<SerialSignalState> handler in handlers.GetInvocationList())
+                try { handler(state); } catch (Exception e) { ReportTrace($"SignalsChanged subscriber exception: {e}", TraceFlags.Detail); }
+        });
     }
     private void DispatchData(ReceivedData data)
     {
@@ -914,20 +924,43 @@ public sealed class SerialChannel : IDisposable
     private void Dispatch(EventHandler? handlers, string name)
     {
         if (handlers is null) return;
-        foreach (EventHandler handler in handlers.GetInvocationList())
-            try { handler(this, EventArgs.Empty); } catch (Exception e) { ReportTrace($"{name} subscriber exception: {e}", TraceFlags.Detail); }
+        QueueNotification(() =>
+        {
+            foreach (EventHandler handler in handlers.GetInvocationList())
+                try { handler(this, EventArgs.Empty); } catch (Exception e) { ReportTrace($"{name} subscriber exception: {e}", TraceFlags.Detail); }
+        });
     }
     private void ReportTrace(string message, TraceFlags flags = TraceFlags.None)
     {
         var handlers = Trace; if (handlers is null) return;
         var entry = $"SerialChannel @{PortSettings.PortName} {message}";
-        foreach (Action<string, TraceFlags> handler in handlers.GetInvocationList()) try { handler(entry, flags); } catch { }
+        QueueNotification(() =>
+        {
+            foreach (Action<string, TraceFlags> handler in handlers.GetInvocationList()) try { handler(entry, flags); } catch { }
+        });
     }
     private void ReportError(string message)
     {
         var handlers = Error; if (handlers is null) return;
         var entry = $"SerialChannel @{PortSettings.PortName} ERROR: {message}";
-        foreach (Action<string> handler in handlers.GetInvocationList()) try { handler(entry); } catch { }
+        QueueError(handlers, entry);
+    }
+
+    private void QueueError(Action<string> handlers, string entry)
+    {
+        QueueNotification(() =>
+        {
+            foreach (Action<string> handler in handlers.GetInvocationList()) try { handler(entry); } catch { }
+        });
+    }
+
+    // TryWrite cannot run a reader continuation inline. After disposal, new notifications are ignored.
+    private void QueueNotification(Action delivery) => notifications.Writer.TryWrite(delivery);
+
+    private static async Task DeliverNotifications(ChannelReader<Action> reader)
+    {
+        await foreach (var delivery in reader.ReadAllAsync().ConfigureAwait(false))
+            try { delivery(); } catch { /* Diagnostic delivery must not terminate the dispatcher. */ }
     }
 
     private void ThrowIfDisposed() { if (disposed) throw new ObjectDisposedException(nameof(SerialChannel)); }
@@ -937,8 +970,10 @@ public sealed class SerialChannel : IDisposable
 
     /// <summary>Permanently ends connection intent and releases channel-owned resources.</summary>
     /// <remarks>
-    /// Disposal is idempotent. It does not wait indefinitely for arbitrary receive consumers or an uninterruptible
-    /// old transmit worker; session isolation prevents abandoned work from contaminating a later transport session.
+    /// Disposal is idempotent. It does not wait for consumer callbacks. Already queued lifecycle, signal and
+    /// diagnostic notifications may still be delivered after disposal; no new ones are admitted.
+    /// Disposal does not wait indefinitely for an uninterruptible old transmit worker; session isolation prevents
+    /// abandoned work from contaminating a later transport session.
     /// Operations that require a live channel throw <see cref="ObjectDisposedException"/> after disposal.
     /// </remarks>
     public void Dispose()
@@ -962,6 +997,7 @@ public sealed class SerialChannel : IDisposable
             ConnectionState = SerialConnectionState.Disposed;
             retiredSessions.Clear(); // No further acquisition is possible on this channel.
             recoverySignal.Dispose();
+            notifications.Writer.TryComplete();
         }
     }
 }

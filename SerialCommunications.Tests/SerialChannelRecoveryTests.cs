@@ -26,10 +26,11 @@ public sealed class SerialChannelRecoveryTests
     {
         var factory = new FakeSerialTransportFactory(); var original = factory.Enqueue(); var replacement = factory.Enqueue();
         using var device = new SerialChannel(Settings(), factory) { RecoveryPolicy = FastRecovery() };
-        var disconnectingEvents = 0; device.Disconnecting += (_, _) => disconnectingEvents++; Assert.True(device.Connect());
+        var disconnectingEvents = 0; device.Disconnecting += (_, _) => Interlocked.Increment(ref disconnectingEvents); Assert.True(device.Connect());
         original.IsAvailable = false;
         Assert.True(SpinWait.SpinUntil(() => factory.Created.Count >= 2 && device.ConnectionState == SerialConnectionState.Connected, TimeSpan.FromSeconds(2)));
-        Assert.True(device.ConnectionRequested); Assert.Equal(1, disconnectingEvents); Assert.Equal(1, original.CloseCalls); Assert.Equal(1, original.DisposeCalls);
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref disconnectingEvents) == 1, TimeSpan.FromSeconds(2)));
+        Assert.True(device.ConnectionRequested); Assert.Equal(1, Volatile.Read(ref disconnectingEvents)); Assert.Equal(1, original.CloseCalls); Assert.Equal(1, original.DisposeCalls);
         Assert.Equal(0, original.DataReceivedSubscriptions); Assert.Equal(0, original.PinChangedSubscriptions); Assert.True(replacement.IsOpen);
         Assert.Equal(1, device.Telemetry.SuccessfulRecoveries);
     }

@@ -87,7 +87,9 @@ Transmit and receive use the same `SerialProtocolSettings` snapshot semantics. `
 
 `SerialChannelTelemetry.MessagesReceived` counts framed/decoded messages even when a failed check causes a message to be suppressed from consumer delivery. `CheckFailures` independently counts failed checks.
 
-Consumer event handling is asynchronous. The communications layer does not deliberately discard decoded messages merely because application code is slow; consumers that need bounded admission or back-pressure should impose that policy above SerialCommunications.
+Public events use conventional .NET event subscriptions, with asynchronous delivery. Lifecycle (`Connected`, `Disconnecting`), modem signal, trace and error notifications share one FIFO dispatcher per channel; received messages have a separate session-scoped dispatcher. Notifications represent observations when queued, not necessarily current state when handled. In particular, `Disconnecting` is a notification, not a synchronous opportunity to delay transport release. There is no ordering guarantee between the two dispatchers. Subscribers run sequentially within each dispatcher; exceptions are isolated, but a blocked subscriber can delay subsequent deliveries on that dispatcher.
+
+Neither queue has a fixed capacity: communications workers do not wait for slow consumers or discard messages or notifications merely because a handler is slow. As before, pending receive deliveries are abandoned when their session retires. Consumers must return promptly or supply their own admission policy to prevent backlog growth. Disconnect and disposal do not wait for consumer callbacks; already queued lifecycle, signal and diagnostic notifications may be delivered after disposal, while new ones are no longer admitted.
 
 ## Diagnostics and telemetry
 

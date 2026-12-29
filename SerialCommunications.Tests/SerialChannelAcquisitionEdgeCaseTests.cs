@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using SerialCommunications.Serial;
 
 namespace SerialCommunications.Tests;
@@ -16,15 +17,15 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
         using var gate = new ManualResetEventSlim(false);
         blocked.OpenGate = gate;
         using var device = new SerialChannel(Settings(), factory);
-        var errors = new List<string>();
-        device.Error += errors.Add;
+        var errors = new ConcurrentQueue<string>();
+        device.Error += errors.Enqueue;
 
         var first = Task.Run(device.Connect);
         Assert.True(blocked.OpenEntered.Wait(TimeSpan.FromSeconds(2)));
 
         Assert.False(device.Connect());
         Assert.Single(factory.Created);
-        Assert.Contains(errors, e => e.Contains("Connect requested while the channel is already connecting", StringComparison.Ordinal));
+        Assert.True(SpinWait.SpinUntil(() => errors.Any(e => e.Contains("Connect requested while the channel is already connecting", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
 
         gate.Set();
         Assert.True(await first.WaitAsync(TimeSpan.FromSeconds(2)));
@@ -38,14 +39,14 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
         var factory = new FakeSerialTransportFactory();
         factory.Enqueue();
         using var device = new SerialChannel(Settings(), factory);
-        var errors = new List<string>();
-        device.Error += errors.Add;
+        var errors = new ConcurrentQueue<string>();
+        device.Error += errors.Enqueue;
 
         Assert.True(device.Connect());
         Assert.False(device.Connect());
 
         Assert.Single(factory.Created);
-        Assert.Contains(errors, e => e.Contains("Connect requested while the channel is already connected", StringComparison.Ordinal));
+        Assert.True(SpinWait.SpinUntil(() => errors.Any(e => e.Contains("Connect requested while the channel is already connected", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
         Assert.Equal(SerialConnectionState.Connected, device.ConnectionState);
         Assert.True(device.Ready);
     }
@@ -304,8 +305,8 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
         using var gate = new ManualResetEventSlim(false);
         recovery.OpenGate = gate;
         using var device = new SerialChannel(Settings(), factory) { RecoveryPolicy = FastRecovery() };
-        var errors = new List<string>();
-        device.Error += errors.Add;
+        var errors = new ConcurrentQueue<string>();
+        device.Error += errors.Enqueue;
 
         Assert.False(device.Connect());
         Assert.True(recovery.OpenEntered.Wait(TimeSpan.FromSeconds(2)));
@@ -313,7 +314,7 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
 
         Assert.False(device.Connect());
         Assert.Equal(2, factory.Created.Count);
-        Assert.Contains(errors, e => e.Contains("Connect requested while the channel is already connecting", StringComparison.Ordinal));
+        Assert.True(SpinWait.SpinUntil(() => errors.Any(e => e.Contains("Connect requested while the channel is already connecting", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
 
         gate.Set();
         Assert.True(SpinWait.SpinUntil(() => device.ConnectionState == SerialConnectionState.Connected, TimeSpan.FromSeconds(2)));

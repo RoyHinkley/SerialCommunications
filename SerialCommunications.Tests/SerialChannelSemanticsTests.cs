@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using SerialCommunications.Serial;
 
 namespace SerialCommunications.Tests;
@@ -82,9 +83,8 @@ public sealed class SerialChannelSemanticsTests
         {
             ProtocolSettings = SerialProtocolSettings.Crc16(options)
         }, factory);
-        var traces = new List<string>();
-        var sync = new object();
-        channel.Trace += (message, _) => { lock (sync) traces.Add(message); };
+        var traces = new ConcurrentQueue<string>();
+        channel.Trace += (message, _) => traces.Enqueue(message);
         Assert.True(channel.Connect());
 
         var payload = new byte[] { 0x10, 0x20, 0x31 };
@@ -93,7 +93,7 @@ public sealed class SerialChannelSemanticsTests
 
         Assert.True(SpinWait.SpinUntil(() => channel.Telemetry.MessagesTransmitted == 1, TimeSpan.FromSeconds(2)));
         Assert.Equal(expected, transport.Writes.Single());
-        lock (sync) Assert.Contains(traces, entry => entry.Contains($"Transmit: {BinaryDataFormatter.ToHexBytes(expected)}", StringComparison.Ordinal));
+        Assert.True(SpinWait.SpinUntil(() => traces.Any(entry => entry.Contains($"Transmit: {BinaryDataFormatter.ToHexBytes(expected)}", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
     }
 
     [Fact]
@@ -135,15 +135,14 @@ public sealed class SerialChannelSemanticsTests
         var factory = new FakeSerialTransportFactory();
         var transport = factory.Enqueue();
         using var channel = new SerialChannel(new SerialPortSettings("TEST", 115200), factory);
-        var traces = new List<string>();
-        var sync = new object();
-        channel.Trace += (message, _) => { lock (sync) traces.Add(message); };
+        var traces = new ConcurrentQueue<string>();
+        channel.Trace += (message, _) => traces.Enqueue(message);
         Assert.True(channel.Connect());
 
         Assert.True(channel.Command(new byte[] { 0x41, 0x42 }));
 
         Assert.True(SpinWait.SpinUntil(() => channel.Telemetry.MessagesTransmitted == 1, TimeSpan.FromSeconds(2)));
-        lock (sync) Assert.Contains(traces, entry => entry.Contains("Transmit: 41 42", StringComparison.Ordinal));
+        Assert.True(SpinWait.SpinUntil(() => traces.Any(entry => entry.Contains("Transmit: 41 42", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
         Assert.Equal(1, transport.WriteCalls);
     }
 
@@ -154,17 +153,17 @@ public sealed class SerialChannelSemanticsTests
         var transport = factory.Enqueue();
         transport.WriteException = new IOException("write failed");
         using var channel = new SerialChannel(new SerialPortSettings("TEST", 115200), factory);
-        var traces = new List<string>();
-        var sync = new object();
-        channel.Trace += (message, _) => { lock (sync) traces.Add(message); };
+        var traces = new ConcurrentQueue<string>();
+        channel.Trace += (message, _) => traces.Enqueue(message);
+        var errors = new ConcurrentQueue<string>();
+        channel.Error += errors.Enqueue;
         Assert.True(channel.Connect());
 
         Assert.True(channel.Command(new byte[] { 0x41, 0x42 }));
-        Assert.True(transport.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
-        Thread.Sleep(30);
+        Assert.True(SpinWait.SpinUntil(() => errors.Any(entry => entry.Contains("transmit exception", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
 
         Assert.Equal(0, channel.Telemetry.MessagesTransmitted);
-        lock (sync) Assert.DoesNotContain(traces, entry => entry.Contains("Transmit: 41 42", StringComparison.Ordinal));
+        Assert.DoesNotContain(traces, entry => entry.Contains("Transmit: 41 42", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -173,18 +172,21 @@ public sealed class SerialChannelSemanticsTests
         var factory = new FakeSerialTransportFactory();
         factory.Enqueue();
         using var channel = new SerialChannel(new SerialPortSettings("TEST", 115200), factory);
-        var errors = new List<string>();
-        var traces = new List<(string Message, TraceFlags Flags)>();
-        channel.Error += errors.Add;
-        channel.Trace += (message, flags) => traces.Add((message, flags));
+        var errors = new ConcurrentQueue<string>();
+        var traces = new ConcurrentQueue<(string Message, TraceFlags Flags)>();
+        channel.Error += errors.Enqueue;
+        channel.Trace += (message, flags) => traces.Enqueue((message, flags));
         channel.Connected += (_, _) => throw new InvalidOperationException("consumer bug");
+        var connected = 0;
+        channel.Connected += (_, _) => Interlocked.Increment(ref connected);
 
         Assert.True(channel.Connect());
 
-        Assert.Empty(errors);
-        Assert.Contains(traces, entry =>
+        Assert.True(SpinWait.SpinUntil(() => traces.Any(entry =>
             entry.Flags.HasFlag(TraceFlags.Detail) &&
-            entry.Message.Contains("Connected subscriber exception", StringComparison.Ordinal));
+            entry.Message.Contains("Connected subscriber exception", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
+        Assert.Equal(1, Volatile.Read(ref connected));
+        Assert.Empty(errors);
     }
 
     private static CrcOptions TestCrc() => new()

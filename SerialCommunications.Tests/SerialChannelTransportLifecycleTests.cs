@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using SerialCommunications.Serial;
 
 namespace SerialCommunications.Tests;
@@ -13,7 +14,7 @@ public sealed class SerialChannelTransportLifecycleTests
         var transport = factory.Enqueue();
         using var device = new SerialChannel(Settings(), factory);
         var disconnectingEvents = 0;
-        device.Disconnecting += (_, _) => disconnectingEvents++;
+        device.Disconnecting += (_, _) => Interlocked.Increment(ref disconnectingEvents);
 
         Assert.False(device.ConnectionRequested);
         Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
@@ -30,11 +31,50 @@ public sealed class SerialChannelTransportLifecycleTests
         Assert.False(device.ConnectionRequested);
         Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
         Assert.False(device.Ready);
-        Assert.Equal(1, disconnectingEvents);
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref disconnectingEvents) == 1, TimeSpan.FromSeconds(2)));
         Assert.Equal(0, transport.DataReceivedSubscriptions);
         Assert.Equal(0, transport.PinChangedSubscriptions);
         Assert.Equal(1, transport.CloseCalls);
         Assert.Equal(1, transport.DisposeCalls);
+    }
+
+    [Fact]
+    public async Task Blocked_connected_subscriber_does_not_delay_communications_or_disposal()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        using var device = new SerialChannel(Settings(), factory);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = new ConcurrentQueue<string>();
+        device.Connected += (_, _) =>
+        {
+            delivered.Enqueue("connected");
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+        };
+        device.Disconnecting += (_, _) => delivered.Enqueue("disconnecting");
+
+        try
+        {
+            var connect = Task.Run(device.Connect);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(await connect.WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.True(device.Command(new byte[] { 0x41 }));
+            Assert.True(SpinWait.SpinUntil(() => device.Telemetry.MessagesTransmitted == 1, TimeSpan.FromSeconds(2)));
+            Assert.Equal(1, transport.WriteCalls);
+
+            Assert.True(await Task.Run(device.Disconnect).WaitAsync(TimeSpan.FromSeconds(3)));
+            await Task.Run(device.Dispose).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(SerialConnectionState.Disposed, device.ConnectionState);
+            Assert.Equal(new[] { "connected" }, delivered.ToArray());
+            Assert.Equal(1, transport.CloseCalls);
+            Assert.Equal(1, transport.DisposeCalls);
+        }
+        finally { release.TrySetResult(); }
+
+        Assert.True(SpinWait.SpinUntil(() => delivered.Count == 2, TimeSpan.FromSeconds(2)));
+        Assert.Equal(new[] { "connected", "disconnecting" }, delivered.ToArray());
     }
 
     [Fact]
@@ -103,14 +143,14 @@ public sealed class SerialChannelTransportLifecycleTests
         transport.OpenException = new IOException("open failed");
         using var device = new SerialChannel(Settings(), factory);
         var disconnectingEvents = 0;
-        device.Disconnecting += (_, _) => disconnectingEvents++;
+        device.Disconnecting += (_, _) => Interlocked.Increment(ref disconnectingEvents);
 
         Assert.False(device.Connect());
 
         Assert.True(device.ConnectionRequested);
         Assert.Equal(SerialConnectionState.Unavailable, device.ConnectionState);
         Assert.False(device.Ready);
-        Assert.Equal(0, disconnectingEvents);
+        Assert.Equal(0, Volatile.Read(ref disconnectingEvents));
         Assert.Equal(1, transport.OpenCalls);
         Assert.Equal(1, transport.CloseCalls);
         Assert.Equal(1, transport.DisposeCalls);
@@ -126,14 +166,14 @@ public sealed class SerialChannelTransportLifecycleTests
         transport.DiscardInException = new IOException("discard failed");
         using var device = new SerialChannel(Settings(), factory);
         var disconnectingEvents = 0;
-        device.Disconnecting += (_, _) => disconnectingEvents++;
+        device.Disconnecting += (_, _) => Interlocked.Increment(ref disconnectingEvents);
 
         Assert.False(device.Connect());
 
         Assert.True(device.ConnectionRequested);
         Assert.Equal(SerialConnectionState.Unavailable, device.ConnectionState);
         Assert.False(device.Ready);
-        Assert.Equal(0, disconnectingEvents);
+        Assert.Equal(0, Volatile.Read(ref disconnectingEvents));
         Assert.Equal(1, transport.OpenCalls);
         Assert.Equal(1, transport.CloseCalls);
         Assert.Equal(1, transport.DisposeCalls);
@@ -168,7 +208,7 @@ public sealed class SerialChannelTransportLifecycleTests
         var transport = factory.Enqueue();
         using var device = new SerialChannel(Settings(), factory);
         var disconnectingEvents = 0;
-        device.Disconnecting += (_, _) => disconnectingEvents++;
+        device.Disconnecting += (_, _) => Interlocked.Increment(ref disconnectingEvents);
         Assert.True(device.Connect());
 
         Assert.True(device.Disconnect());
@@ -176,7 +216,7 @@ public sealed class SerialChannelTransportLifecycleTests
 
         Assert.Equal(SerialConnectionState.Disconnected, device.ConnectionState);
         Assert.False(device.ConnectionRequested);
-        Assert.Equal(1, disconnectingEvents);
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref disconnectingEvents) == 1, TimeSpan.FromSeconds(2)));
         Assert.Equal(1, transport.CloseCalls);
         Assert.Equal(1, transport.DisposeCalls);
     }

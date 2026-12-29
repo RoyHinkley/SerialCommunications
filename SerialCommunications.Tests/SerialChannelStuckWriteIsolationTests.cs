@@ -80,6 +80,55 @@ public sealed class SerialChannelStuckWriteIsolationTests
     }
 
     [Fact]
+    public async Task Blocked_trace_subscriber_does_not_prevent_write_quarantine_or_recovery()
+    {
+        var factory = new FakeSerialTransportFactory();
+        var original = factory.Enqueue();
+        var replacement = factory.Enqueue();
+        using var writeGate = new ManualResetEventSlim(false);
+        original.WriteGate = writeGate;
+        using var device = new SerialChannel(Settings(), factory)
+        {
+            RecoveryPolicy = FastRecovery(),
+            MillisecondsBetweenBytes = 0
+        };
+        var traceEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseTrace = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        device.Error += errors.Enqueue;
+        device.Trace += (message, _) =>
+        {
+            if (!message.Contains("Transmit byte", StringComparison.Ordinal)) return;
+            traceEntered.TrySetResult();
+            releaseTrace.Task.GetAwaiter().GetResult();
+        };
+
+        try
+        {
+            Assert.True(await Task.Run(device.Connect).WaitAsync(TimeSpan.FromSeconds(3)));
+            Assert.True(device.Command(new byte[] { 0x41 }));
+            await traceEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(original.WriteEntered.Wait(TimeSpan.FromSeconds(2)));
+            Assert.True(SpinWait.SpinUntil(() => factory.Created.Count >= 2 &&
+                device.ConnectionState == SerialConnectionState.Connected, TimeSpan.FromSeconds(5)));
+            Assert.True(device.Ready);
+            Assert.Equal(0, original.CloseCalls);
+            Assert.Equal(0, original.DisposeCalls);
+            Assert.Equal(0, replacement.WriteCalls);
+            Assert.Empty(errors); // Error delivery is behind the blocked trace callback.
+        }
+        finally
+        {
+            releaseTrace.TrySetResult();
+            writeGate.Set();
+        }
+
+        Assert.True(SpinWait.SpinUntil(() => errors.Any(e => e.Contains("transport write timed out")),
+            TimeSpan.FromSeconds(2)));
+        Assert.True(original.WriteExited.Wait(TimeSpan.FromSeconds(2)));
+    }
+
+    [Fact]
     public async Task Write_deadline_releases_idle_wait_and_recovers_without_availability_loss_or_replay()
     {
         var factory = new FakeSerialTransportFactory();
