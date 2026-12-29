@@ -1,4 +1,5 @@
 using SerialCommunications.Serial;
+using SerialCommunications.Serial.Protocol;
 
 namespace SerialCommunications.Tests;
 
@@ -95,9 +96,35 @@ public sealed class TermCharacterReceiveTests
         var settings = Pce(TerminatedCrc()); var (payload, wire) = FindFrame(settings, bytes => bytes[^3] == End);
         for (var split = 1; split < wire.Length; split++)
         {
-            using var harness = new ReceiveHarness(settings); harness.Feed(wire[..split]); harness.WaitUntilDrained(); harness.Feed(wire[split..]);
-            var received = harness.WaitForMessages(1).Single(); Assert.True(received.CheckValid); Assert.Equal(payload, received.PayloadBytes.ToArray());
+            // A transport chunk boundary alone is not receive silence.
+            var decoder = settings.CreateMessageDecoder();
+            var messages = new List<DecodedMessage>();
+            decoder.Consume(wire.AsSpan(0, split), messages.Add);
+            Assert.Empty(messages);
+            decoder.Consume(wire.AsSpan(split), messages.Add);
+            var received = Assert.Single(messages);
+            Assert.True(received.CheckValid);
+            Assert.Equal(payload, received.Payload.ToArray());
+            Assert.Equal(wire, received.Frame.ToArray());
         }
+    }
+
+    [Fact]
+    public void Parser_preserves_state_across_receive_notifications()
+    {
+        var settings = Pce(TerminatedCrc());
+        var (payload, wire) = FindFrame(settings, bytes => bytes[^3] == End);
+        using var harness = new ReceiveHarness(settings);
+
+        // Finish the first acquisition at an ambiguous E in the CRC.
+        harness.Feed(wire[..^2]);
+        harness.WaitUntilDrained();
+        harness.Feed(wire[^2..]);
+
+        var received = Assert.Single(harness.WaitForMessages(1));
+        Assert.True(received.CheckValid);
+        Assert.Equal(payload, received.PayloadBytes.ToArray());
+        Assert.Equal(wire, received.WireBytes.ToArray());
     }
 
     [Fact]
@@ -115,8 +142,15 @@ public sealed class TermCharacterReceiveTests
         var settings = Pce(TerminatedCrc()); var payload = System.Text.Encoding.ASCII.GetBytes(" 23.4  24.1  25.0\r\nM  50.00 a  37.25\r\n 22.8  23.0\r\n"); var wire = settings.EncodeFrame(payload);
         for (var split = 1; split < wire.Length; split++)
         {
-            using var harness = new ReceiveHarness(settings); harness.Feed(wire[..split]); harness.WaitUntilDrained(); harness.Feed(wire[split..]);
-            Assert.Equal(payload, harness.WaitForMessages(1).Single().PayloadBytes.ToArray());
+            var decoder = settings.CreateMessageDecoder();
+            var messages = new List<DecodedMessage>();
+            decoder.Consume(wire.AsSpan(0, split), messages.Add);
+            Assert.Empty(messages);
+            decoder.Consume(wire.AsSpan(split), messages.Add);
+            var received = Assert.Single(messages);
+            Assert.True(received.CheckValid);
+            Assert.Equal(payload, received.Payload.ToArray());
+            Assert.Equal(wire, received.Frame.ToArray());
         }
     }
 
@@ -157,7 +191,10 @@ public sealed class TermCharacterReceiveTests
             var factory = new FakeSerialTransportFactory(); transport = factory.Enqueue();
             var configuration = new SerialChannelConfiguration(new SerialPortSettings("TEST", 115200))
             {
-                ProtocolSettings = settings
+                ProtocolSettings = settings,
+                // These tests exercise framing, not real-time silence. The test's bounded
+                // acquisition wait must not inadvertently complete an incomplete message.
+                MaximumMillisecondsSilenceInMessage = 5000
             };
             device = new SerialChannel(configuration, factory);
             device.DataReceived += OnDataReceived; Assert.True(device.Connect());

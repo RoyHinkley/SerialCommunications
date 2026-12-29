@@ -88,7 +88,9 @@ public sealed class ProtocolFramingTransitionTests
         var transport = factory.Enqueue();
         using var device = new SerialChannel(new SerialChannelConfiguration(new SerialPortSettings("TEST", 115200))
         {
-            ProtocolSettings = oldSettings
+            ProtocolSettings = oldSettings,
+            // Keep the partial frame pending across the test's scheduling/coordination wait.
+            MaximumMillisecondsSilenceInMessage = 5000
         }, factory);
         var received = new List<ReceivedData>();
         var sync = new object();
