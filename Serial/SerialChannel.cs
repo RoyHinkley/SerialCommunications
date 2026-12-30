@@ -7,15 +7,15 @@ using SerialCommunications.Serial.Protocol;
 namespace SerialCommunications.Serial;
 
 /// <summary>Snapshot of serial modem/control signal state.</summary>
-/// <param name="Rts">Request-to-send output state.</param>
+/// <param name="Rts">Request-to-send output state, or null when hardware handshaking owns RTS and its state cannot be queried.</param>
 /// <param name="Cts">Clear-to-send input state.</param>
 /// <param name="Dtr">Data-terminal-ready output state.</param>
 /// <param name="Dsr">Data-set-ready input state.</param>
 /// <param name="Dcd">Carrier-detect input state.</param>
 /// <param name="Ring">Whether the triggering pin notification was a ring indication.</param>
-public readonly record struct SerialSignalState(bool Rts, bool Cts, bool Dtr, bool Dsr, bool Dcd, bool Ring)
+public readonly record struct SerialSignalState(bool? Rts, bool Cts, bool Dtr, bool Dsr, bool Dcd, bool Ring)
 {
-    public override string ToString() => $"RTS={(Rts ? 1 : 0)} CTS={(Cts ? 1 : 0)} DTR={(Dtr ? 1 : 0)} DSR={(Dsr ? 1 : 0)} DCD={(Dcd ? 1 : 0)} RI={(Ring ? 1 : 0)}";
+    public override string ToString() => $"RTS={(Rts.HasValue ? (Rts.Value ? "1" : "0") : "?")} CTS={(Cts ? 1 : 0)} DTR={(Dtr ? 1 : 0)} DSR={(Dsr ? 1 : 0)} DCD={(Dcd ? 1 : 0)} RI={(Ring ? 1 : 0)}";
 }
 
 /// <summary>Coordinates serial transport ownership, message processing, pacing, recovery, and diagnostics.</summary>
@@ -1371,8 +1371,15 @@ public sealed class SerialChannel : IDisposable
         }
 
         state = default;
-        if (!Read("RTS", p.GetRts, out var rts) ||
-            !Read("CTS", p.GetCts, out var cts) ||
+        // System.IO.Ports cannot get RtsEnable when RTS/CTS handshaking owns the signal.
+        // Do not let that unavailable measurement prevent valid input-signal observations.
+        bool? rts = null;
+        if (!p.RtsOwnedByHandshake)
+        {
+            if (!Read("RTS", p.GetRts, out var rtsValue)) return false;
+            rts = rtsValue;
+        }
+        if (!Read("CTS", p.GetCts, out var cts) ||
             !Read("DTR", p.GetDtr, out var dtr) ||
             !Read("DSR", p.GetDsr, out var dsr) ||
             !Read("DCD", p.GetDcd, out var dcd)) return false;

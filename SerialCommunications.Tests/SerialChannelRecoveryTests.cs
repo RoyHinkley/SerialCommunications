@@ -276,6 +276,50 @@ public sealed class SerialChannelRecoveryTests
     }
 
 
+    [Theory]
+    [InlineData(SerialHandshake.RequestToSend)]
+    [InlineData(SerialHandshake.RequestToSendXOnXOff)]
+    public void Handshake_owned_rts_is_unknown_without_preventing_cts_notifications(SerialHandshake handshake)
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        var rtsQueries = 0;
+        transport.BeforeMediationOperation = name =>
+        {
+            if (name != "RTS state") return;
+            Interlocked.Increment(ref rtsQueries);
+            throw new InvalidOperationException("RTS is owned by hardware handshaking.");
+        };
+        transport.CtsHolding = false;
+        transport.DtrEnable = true;
+        transport.DsrHolding = true;
+        transport.CDHolding = true;
+        using var device = new SerialChannel(new SerialPortSettings("TEST", 115200, Handshake: handshake), factory);
+        var signals = new System.Collections.Concurrent.ConcurrentQueue<SerialSignalState>();
+        var traces = new System.Collections.Concurrent.ConcurrentQueue<SerialSignalState>();
+        device.SignalsChanged += signals.Enqueue;
+        device.Trace += record =>
+        {
+            if (record.Observation is SignalStateTrace signal) traces.Enqueue(signal.State);
+        };
+
+        Assert.True(device.Connect());
+        Assert.True(SpinWait.SpinUntil(() => signals.Any(s => !s.Cts) && traces.Any(s => !s.Cts), TimeSpan.FromSeconds(2)));
+        var initial = signals.First(s => !s.Cts);
+        Assert.Null(initial.Rts);
+        Assert.True(initial.Dtr);
+        Assert.True(initial.Dsr);
+        Assert.True(initial.Dcd);
+        Assert.Contains("RTS=?", initial.ToString());
+        transport.CtsHolding = true;
+        transport.RaisePinChanged();
+        Assert.True(SpinWait.SpinUntil(() => signals.Any(s => s.Cts) && traces.Any(s => s.Cts), TimeSpan.FromSeconds(2)));
+        Assert.All(signals, state => Assert.Null(state.Rts));
+        Assert.All(traces, state => Assert.Null(state.Rts));
+        Assert.Equal(0, Volatile.Read(ref rtsQueries));
+        Assert.True(device.Ready);
+    }
+
     [Fact]
     public async Task Initial_signal_query_timeout_prevents_connected_publication()
     {

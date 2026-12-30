@@ -77,6 +77,7 @@ internal sealed class TransportSession
     }
 
     public string EndpointName => settings.PortName;
+    internal bool RtsOwnedByHandshake => settings.Handshake is SerialHandshake.RequestToSend or SerialHandshake.RequestToSendXOnXOff;
     public TransportQuarantineTrace? QuarantineObservation { get; private set; }
     public Phase CurrentPhase => (Phase)Volatile.Read(ref phase);
     public bool IsQuarantined => Volatile.Read(ref quarantined) != 0;

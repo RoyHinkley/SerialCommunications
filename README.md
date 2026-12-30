@@ -125,7 +125,7 @@ This boundary is intentional rather than an omission: those policies vary substa
 
 ## Serial control signals
 
-`SerialPortSettings` configures RTS and DTR with `RtsEnable` and `DtrEnable`, both enabled by default. When RTS/CTS handshaking owns RTS, the transport ignores the explicit `RtsEnable` setting. RTS Toggle is not supported; RS-485 transmit-direction control, where needed, should be provided by a suitable adapter.
+`SerialPortSettings` configures RTS and DTR with `RtsEnable` and `DtrEnable`, both enabled by default. When RTS/CTS handshaking owns RTS, the transport ignores the explicit `RtsEnable` setting. `SerialSignalState.Rts` is nullable: `null` (rendered `RTS=?`) means RTS is handshake-owned and cannot be queried through `SerialPort.RtsEnable`. CTS and the other available signal values continue to be sampled. RTS Toggle is not supported; RS-485 transmit-direction control, where needed, should be provided by a suitable adapter.
 
 ## License and provenance
 
