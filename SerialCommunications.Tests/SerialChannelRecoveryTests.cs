@@ -223,7 +223,7 @@ public sealed class SerialChannelRecoveryTests
         using var device = new SerialChannel(Settings(), factory)
             { RecoveryPolicy = new SerialRecoveryPolicy(TimeSpan.FromMilliseconds(20), MaximumAttempts: 0) };
         var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        device.Error += errors.Enqueue;
+        device.Error += record => errors.Enqueue(record.ToString());
         Assert.True(device.Connect());
 
         transport.BeforeMediationOperation = name =>

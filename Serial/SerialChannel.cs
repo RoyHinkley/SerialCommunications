@@ -82,15 +82,15 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Reports a snapshot of changed modem/control signal state; rapidly repeated pin notifications may coalesce before sampling.</summary>
     public event Action<SerialSignalState>? SignalsChanged;
 
-    /// <summary>Human-readable operational and diagnostic trace stream, separate from <see cref="Error"/>.</summary>
+    /// <summary>Structured operational and diagnostic trace stream, separate from <see cref="Error"/>.</summary>
     /// <remarks>Receive-message observations preserve the full recognized wire frame and are admitted at decoding,
     /// independently of consumer delivery. A trace does not imply that a DataReceived subscriber has run.</remarks>
-    public event Action<string, TraceFlags>? Trace;
+    public event Action<TraceRecord>? Trace;
 
     /// <summary>Separate notification of communications-layer errors and rejected operations reported as errors.</summary>
     /// <remarks>Error messages are not duplicated in <see cref="Trace"/>. Subscribe to both for the complete diagnostic record.
     /// Framing and check failures are admitted at decoding even when the candidate is suppressed from DataReceived.</remarks>
-    public event Action<string>? Error;
+    public event Action<TraceRecord>? Error;
 
     /// <summary>Elapsed milliseconds since the current transmit session's last returned write attempt or session start.</summary>
     public double MillisecondsSinceLastTx => txSession?.Stopwatch.Elapsed.TotalMilliseconds ?? 0;
@@ -172,7 +172,7 @@ public sealed class SerialChannel : IDisposable
     private int repeatedRecoveryFailures;
 
     internal sealed class TxSession(TransportSession transport, SerialProtocolSettings protocolSettings,
-        Action<string, TraceFlags>? reportTrace = null) : IDisposable
+        Action<TraceObservation, TraceFlags>? reportTrace = null) : IDisposable
     {
         private readonly object gate = new();
         private readonly record struct PendingCommand(byte[] Payload, TaskCompletionSource<TransmissionResult>? Completion);
@@ -200,7 +200,7 @@ public sealed class SerialChannel : IDisposable
         public void SetProtocolSettings(SerialProtocolSettings value) => Volatile.Write(ref protocolSettings, value);
 
         public bool TryEnqueue(byte[] command, TaskCompletionSource<TransmissionResult>? completion = null,
-            string? admissionTrace = null)
+            CommandTrace? admissionTrace = null)
         {
             lock (gate)
             {
@@ -243,7 +243,7 @@ public sealed class SerialChannel : IDisposable
         }
 
         public TransmissionResult? CompleteCommand(TransmissionStatus status, Exception? failure = null,
-            SerialChannelTelemetry? telemetry = null)
+            SerialChannelTelemetry? telemetry = null, Action<TransmissionResult>? reportOutcome = null)
         {
             TaskCompletionSource<TransmissionResult>? completion;
             TransmissionResult result;
@@ -258,6 +258,7 @@ public sealed class SerialChannel : IDisposable
                 writeRequested = false;
                 // Count a successful terminal outcome before exposing idle to observers.
                 if (status == TransmissionStatus.Written) telemetry?.RecordMessageTransmitted();
+                reportOutcome?.Invoke(result);
                 Volatile.Write(ref outstanding, outstanding - 1);
                 if (outstanding == 0) idleSignal.Set();
             }
@@ -325,9 +326,8 @@ public sealed class SerialChannel : IDisposable
 
                 // Aggregate the loss without retaining or walking the payload queue during retirement.
                 if (queuedCount != 0 || hadActive)
-                    reportTrace?.Invoke($"Transmit session {activeResult.Status}: {queuedCount} queued command(s) abandoned without a write; " +
-                        (hadActive ? $"in-progress command abandoned (write requested: {activeResult.WriteRequested})." : "no in-progress command."),
-                        TraceFlags.None);
+                    reportTrace?.Invoke(new AbandonedCommandsTrace(activeResult.Status, queuedCount, hadActive,
+                        activeResult.WriteRequested), TraceFlags.None);
             }
 
             PublishOutcome(activeCompletion, activeResult);
@@ -454,14 +454,15 @@ public sealed class SerialChannel : IDisposable
         ThrowIfDisposed();
         var session = txSession;
         var endpoint = session?.Transport.EndpointName ?? PortSettings.PortName;
-        var description = Trace is null ? null : $"received Command \"{BinaryDataFormatter.ToEscapedText(command)}\"";
+        var diagnosticPayload = Trace is null ? null : command.ToArray();
         string reason;
         if (command.IsEmpty) reason = "empty payload";
         else if (session is null || !session.Active || !IsReady(session.Transport)) reason = "no ready transmit session";
         else if (session.TryEnqueue(command.ToArray(), completion,
-            description is null ? null : $"{description}: accepted into transmit queue.")) return true;
+            diagnosticPayload is null ? null : new CommandTrace(diagnosticPayload, true))) return true;
         else reason = "transmit session stopped or quarantined";
-        ReportTrace($"{description ?? "Command"}: rejected (not queued): {reason}.", TraceFlags.None, endpoint);
+        if (diagnosticPayload is not null)
+            ReportTrace(new CommandTrace(diagnosticPayload, false, reason), TraceFlags.None, endpoint);
         return false;
     }
 
@@ -526,17 +527,17 @@ public sealed class SerialChannel : IDisposable
             ThrowIfDisposed();
             if (retirement is not null)
             {
-                ReportError("Connect requested while the channel is retiring its previous session.");
+                ReportError(TraceCategory.Connection, "Connect requested while the channel is retiring its previous session.");
                 return false;
             }
             if (ConnectionState == SerialConnectionState.Connecting || acquisitionAttempt is not null)
             {
-                ReportError("Connect requested while the channel is already connecting.");
+                ReportError(TraceCategory.Connection, "Connect requested while the channel is already connecting.");
                 return false;
             }
             if (ConnectionState == SerialConnectionState.Connected)
             {
-                ReportError("Connect requested while the channel is already connected.");
+                ReportError(TraceCategory.Connection, "Connect requested while the channel is already connected.");
                 return false;
             }
             ConnectionRequested = true;
@@ -547,7 +548,7 @@ public sealed class SerialChannel : IDisposable
             {
                 BeginRecoveryPeriod();
                 ConnectionState = SerialConnectionState.Unavailable;
-                ReportError($"connection maintenance startup failed: {e}");
+                ReportError(TraceCategory.Connection, $"connection maintenance startup failed: {e}");
                 return false;
             }
             attempt = StartAcquisition(false);
@@ -575,7 +576,7 @@ public sealed class SerialChannel : IDisposable
             var report = !capacityExhausted || !recovery;
             capacityExhausted = true;
             if (report)
-                ReportError($"acquisition suspended: {retiredSessions.Count} retired sessions with outstanding work exceed the configured tolerance of {maximum}.");
+                ReportError(TraceCategory.Transport, $"acquisition suspended: {retiredSessions.Count} retired sessions with outstanding work exceed the configured tolerance of {maximum}.");
             return null;
         }
         capacityExhausted = false;
@@ -585,8 +586,9 @@ public sealed class SerialChannel : IDisposable
             Telemetry.RecordRecoveryAttempt();
         }
         ConnectionState = SerialConnectionState.Connecting;
-        if (!recovery || repeatedRecoveryFailures < 3)
-            ReportTrace(recovery ? "recovery connection attempt..." : "connecting...", recovery ? TraceFlags.Detail : TraceFlags.None);
+        if (!recovery) ReportTrace(TraceCategory.Connection, "connecting...");
+        else if (repeatedRecoveryFailures < 3)
+            ReportTrace(new RecoveryTrace(TraceRecoveryStage.Attempt, RecoveryAttempts, recoverySw.Elapsed), TraceFlags.Detail);
         try
         {
             var attempt = new AcquisitionAttempt(CreateTransportSession(), recovery);
@@ -607,7 +609,7 @@ public sealed class SerialChannel : IDisposable
             acquisitionAttempt = null;
             ConnectionState = SerialConnectionState.Unavailable;
             if (!recovery) BeginRecoveryPeriod();
-            if (recovery) RecordRecoveryFailure(e); else ReportError($"Connect failed: {e}");
+            if (recovery) RecordRecoveryFailure(e); else ReportError(TraceCategory.Connection, $"Connect failed: {e}");
             return null;
         }
     }
@@ -630,7 +632,7 @@ public sealed class SerialChannel : IDisposable
         if (ReferenceEquals(port, session) && ConnectionRequested && !disposed &&
             ConnectionState == SerialConnectionState.Connected)
             cycle?.Wake();
-        ReportError($"transport session quarantined: {reason}", session.EndpointName);
+        ReportError(TraceCategory.Transport, $"transport session quarantined: {reason}", session.EndpointName);
     }
 
     private void AcquireTransport(AcquisitionAttempt attempt)
@@ -674,7 +676,7 @@ public sealed class SerialChannel : IDisposable
                         // Prepare a complete pair of communications workers before publication.
                         // No receive notification or command can reach this candidate yet.
                         var transmit = candidateTransmit = new TxSession(transport, protocolSettings,
-                            (message, flags) => ReportTrace(message, flags, transport.EndpointName));
+                            (observation, flags) => ReportTrace(observation, flags, transport.EndpointName));
                         candidateReceive = CreateReceivePipeline(transport);
                         transmit.Thread = StartThread(() => Transmit(transmit), "transmit");
                     }
@@ -699,11 +701,11 @@ public sealed class SerialChannel : IDisposable
                     if (attempt.Recovery)
                     {
                         Telemetry.RecordSuccessfulRecovery();
-                        ReportTrace($"connection recovered after {RecoveryAttempts} attempt{(RecoveryAttempts == 1 ? "" : "s")} and {recoverySw.Elapsed.TotalSeconds:0.0} s.");
+                        ReportTrace(new RecoveryTrace(TraceRecoveryStage.Recovered, RecoveryAttempts, recoverySw.Elapsed), endpointName: transport.EndpointName);
                         recoveryFailureSignature = null;
                         repeatedRecoveryFailures = 0;
                     }
-                    else ReportTrace("connected.");
+                    else ReportTrace(TraceCategory.Connection, "connected.", endpointName: transport.EndpointName);
                     if (initialSignals is { } state) PublishSignalState(state, force: true);
                     Dispatch(Connected, nameof(Connected));
                     // A notification after the initial discard but before publication cannot
@@ -723,7 +725,7 @@ public sealed class SerialChannel : IDisposable
                     if (failure is not null && mayPublish)
                     {
                         if (attempt.Recovery) RecordRecoveryFailure(failure);
-                        else ReportError($"Connect failed: {failure}", transport.EndpointName);
+                        else ReportError(TraceCategory.Connection, $"Connect failed: {failure}", transport.EndpointName);
                     }
                 }
             }
@@ -748,7 +750,7 @@ public sealed class SerialChannel : IDisposable
                     TrackRetired(transport);
                 }
             }
-            ReportError($"acquisition coordinator exception: {e}", transport.EndpointName);
+            ReportError(TraceCategory.Transport, $"acquisition coordinator exception: {e}", transport.EndpointName);
         }
         finally
         {
@@ -801,11 +803,11 @@ public sealed class SerialChannel : IDisposable
                 if (port is null)
                 {
                     if (!disposed && ConnectionState == SerialConnectionState.Disconnected) return true;
-                    if (!disposed) ReportTrace("disconnecting...");
+                    if (!disposed) ReportTrace(TraceCategory.Connection, "disconnecting...");
                     FinishConnectionState();
                     return true;
                 }
-                ReportTrace("disconnecting...");
+                ReportTrace(TraceCategory.Connection, "disconnecting...");
                 retiring = DetachSession();
                 ownsRetirement = true;
             }
@@ -858,13 +860,13 @@ public sealed class SerialChannel : IDisposable
 
     private void MaintainConnection(MaintenanceCycle cycle)
     {
-        ReportTrace("starting connection maintenance thread.", TraceFlags.Detail);
+        ReportTrace(TraceCategory.Worker, "starting connection maintenance thread.", TraceFlags.Detail);
         try
         {
             while (cycle.Active)
             {
                 var delay = ConnectionState == SerialConnectionState.Unavailable ? RecoveryPolicy.RetryInterval : AvailabilityPollInterval;
-                if (delay <= TimeSpan.Zero) { if (cycle.Active) ReportError("recovery stopped: RetryInterval must be greater than zero."); cycle.Stop(); break; }
+                if (delay <= TimeSpan.Zero) { if (cycle.Active) ReportError(TraceCategory.Recovery, "recovery stopped: RetryInterval must be greater than zero."); cycle.Stop(); break; }
                 cycle.Signal.WaitOne(delay);
                 if (!cycle.Active) break;
 
@@ -884,12 +886,12 @@ public sealed class SerialChannel : IDisposable
                             policy = RecoveryPolicy;
                             if (!policy.AllowsAttempt(RecoveryAttempts, recoverySw.Elapsed))
                             {
-                                ReportTrace($"automatic recovery stopped after {RecoveryAttempts} attempt{(RecoveryAttempts == 1 ? "" : "s")} and {recoverySw.Elapsed.TotalSeconds:0.0} s; connection remains requested and unavailable.");
+                                ReportTrace(new RecoveryTrace(TraceRecoveryStage.Exhausted, RecoveryAttempts, recoverySw.Elapsed));
                                 cycle.Stop();
                                 break;
                             }
                         }
-                        catch (Exception e) { ReportError($"recovery policy invalid: {e.Message}"); cycle.Stop(); break; }
+                        catch (Exception e) { ReportError(TraceCategory.Recovery, $"recovery policy invalid: {e.Message}"); cycle.Stop(); break; }
                         attempt = StartAcquisition(true);
                     }
                 }
@@ -897,11 +899,11 @@ public sealed class SerialChannel : IDisposable
                 if (attempt is not null) _ = attempt.Completion.Task.GetAwaiter().GetResult();
             }
         }
-        catch (Exception e) { if (cycle.Active) ReportError($"connection maintenance exception: {e}"); }
+        catch (Exception e) { if (cycle.Active) ReportError(TraceCategory.Worker, $"connection maintenance exception: {e}"); }
         finally
         {
             cycle.Dispose();
-            ReportTrace("ending connection maintenance thread.", TraceFlags.Detail);
+            ReportTrace(TraceCategory.Worker, "ending connection maintenance thread.", TraceFlags.Detail);
         }
     }
 
@@ -945,11 +947,11 @@ public sealed class SerialChannel : IDisposable
         {
             if (!ReferenceEquals(maintenance, cycle) || !cycle.Active || disposed || !ConnectionRequested ||
                 !ReferenceEquals(port, observed) || ConnectionState != SerialConnectionState.Connected) return;
-            if (status == TransportSession.OperationResult.Failed) ReportError($"transport status query {status}: {observed.LastFailure?.Message}");
-            if (changes != 0) ReportTrace($"pin changed: {changes}", TraceFlags.Detail | TraceFlags.Noisy);
+            if (status == TransportSession.OperationResult.Failed) ReportError(TraceCategory.Transport, $"transport status query {status}: {observed.LastFailure?.Message}", observed.EndpointName);
+            if (changes != 0) ReportTrace(TraceCategory.Signals, $"pin changed: {changes}", TraceFlags.Detail | TraceFlags.Noisy, observed.EndpointName);
             if (unavailable || observed.IsQuarantined)
             {
-                ReportTrace("transport unavailable; preserving connection request and releasing transport.");
+                ReportTrace(TraceCategory.Transport, "transport unavailable; preserving connection request and releasing transport.", endpointName: observed.EndpointName);
                 retiring = DetachSession();
             }
             else if (signals is { } state) PublishSignalState(state);
@@ -963,11 +965,11 @@ public sealed class SerialChannel : IDisposable
         if (!StringComparer.Ordinal.Equals(signature, recoveryFailureSignature))
         {
             recoveryFailureSignature = signature; repeatedRecoveryFailures = 1;
-            ReportError($"recovery attempt {RecoveryAttempts} failed: {signature}"); return;
+            ReportError(new RecoveryTrace(TraceRecoveryStage.Failed, RecoveryAttempts, recoverySw.Elapsed, e)); return;
         }
         repeatedRecoveryFailures++;
-        if (repeatedRecoveryFailures <= 3) ReportError($"recovery attempt {RecoveryAttempts} failed: {signature}");
-        else if (repeatedRecoveryFailures == 4) ReportError("continuing recovery attempts despite 4 identical failures; further identical failures will be suppressed until the result changes.");
+        if (repeatedRecoveryFailures <= 3) ReportError(new RecoveryTrace(TraceRecoveryStage.Failed, RecoveryAttempts, recoverySw.Elapsed, e));
+        else if (repeatedRecoveryFailures == 4) ReportError(new RecoveryTrace(TraceRecoveryStage.RepeatedFailuresSuppressed, RecoveryAttempts, recoverySw.Elapsed));
     }
 
     private SerialMessagePipeline CreateReceivePipeline(TransportSession current) =>
@@ -1028,7 +1030,7 @@ public sealed class SerialChannel : IDisposable
         void WorkerTimeout(string message)
         {
             success = false;
-            if (p.IsQuarantined) ReportError(message, p.EndpointName);
+            if (p.IsQuarantined) ReportError(TraceCategory.Transport, message, p.EndpointName);
             else p.Quarantine(message);
         }
 
@@ -1040,7 +1042,7 @@ public sealed class SerialChannel : IDisposable
             p.StopAdmission();
             p.DataReceived -= RxDetected;
             p.PinChanged -= PinChanged;
-            if (p.Shutdown(TransportShutdownTimeout, message => ReportError(message, p.EndpointName))
+            if (p.Shutdown(TransportShutdownTimeout, message => ReportError(TraceCategory.Transport, message, p.EndpointName))
                 != TransportSession.OperationResult.Succeeded)
                 success = false;
 
@@ -1053,7 +1055,7 @@ public sealed class SerialChannel : IDisposable
         {
             success = false;
             p.Quarantine("unexpected session release failure; transport release is unconfirmed.");
-            ReportError($"session release exception: {e}", p.EndpointName);
+            ReportError(TraceCategory.Transport, $"session release exception: {e}", p.EndpointName);
         }
         return success;
     }
@@ -1065,7 +1067,7 @@ public sealed class SerialChannel : IDisposable
         // The coordinator should already have returned from the guarded shutdown and worker joins.
         // Isolate it rather than letting a second teardown caller wait indefinitely.
         var reason = $"session retirement did not complete within {RetirementWaitTimeout.TotalSeconds:0} s.";
-        if (retiring.Transport.IsQuarantined) ReportError(reason);
+        if (retiring.Transport.IsQuarantined) ReportError(TraceCategory.Transport, reason, retiring.Transport.EndpointName);
         else retiring.Transport.Quarantine(reason);
         CompleteRetirement(retiring, false);
         return false;
@@ -1102,7 +1104,7 @@ public sealed class SerialChannel : IDisposable
         else
         {
             ConnectionState = SerialConnectionState.Disconnected;
-            ReportTrace("disconnected.");
+            ReportTrace(TraceCategory.Connection, "disconnected.");
         }
     }
 
@@ -1114,7 +1116,7 @@ public sealed class SerialChannel : IDisposable
 
     private void Transmit(TxSession session)
     {
-        ReportTrace("starting Transmit thread.", TraceFlags.Detail);
+        ReportTrace(TraceCategory.Worker, "starting Transmit thread.", TraceFlags.Detail, session.Transport.EndpointName);
         try
         {
             session.Stopwatch.Restart();
@@ -1133,11 +1135,14 @@ public sealed class SerialChannel : IDisposable
                 var status = TransmissionStatus.Abandoned;
                 Exception? failure = null;
                 byte[]? wire = null;
+                var prefixLength = 0;
                 try
                 {
                     var millisecondsBetweenMessages = MillisecondsBetweenMessages;
                     var millisecondsBetweenBytes = MillisecondsBetweenBytes;
-                    wire = session.ProtocolSettings.EncodeFrame(command);
+                    var settings = session.ProtocolSettings;
+                    prefixLength = settings.TransmitPrefixLength;
+                    wire = settings.EncodeFrame(command);
                     if (TransmitFrame(session, wire, millisecondsBetweenMessages, millisecondsBetweenBytes, pacingWaits))
                         status = TransmissionStatus.Written;
                 }
@@ -1148,24 +1153,24 @@ public sealed class SerialChannel : IDisposable
                 }
                 finally
                 {
-                    var result = session.CompleteCommand(status, failure, Telemetry);
-                    if (result is { Status: TransmissionStatus.Written })
-                        ReportTrace($"Transmit: {BinaryDataFormatter.ToHexBytes(wire!)}", TraceFlags.None, session.Transport.EndpointName);
-                    else if (result is { Status: TransmissionStatus.Failed } failed)
-                        ReportError($"transmit exception: command abandoned without retry; " +
-                            (failed.WriteRequested ? "delivery is indeterminate." : "no write requested.") +
-                            $" {failure}", session.Transport.EndpointName);
-                    else if (result is { } abandoned)
-                        ReportTrace($"Transmit command {abandoned.Status} (write requested: {abandoned.WriteRequested}).",
-                            TraceFlags.None, session.Transport.EndpointName);
+                    session.CompleteCommand(status, failure, Telemetry, result =>
+                    {
+                        if (result.Status == TransmissionStatus.Written && Trace is not null)
+                            ReportTrace(new TransmittedFrameTrace(wire!, prefixLength, command.Length),
+                                endpointName: session.Transport.EndpointName);
+                        else if (result.Status == TransmissionStatus.Failed)
+                            ReportError(new TransmitOutcomeTrace(result), session.Transport.EndpointName);
+                        else if (result.Status != TransmissionStatus.Written)
+                            ReportTrace(new TransmitOutcomeTrace(result), endpointName: session.Transport.EndpointName);
+                    });
                 }
             }
         }
-        catch (Exception e) { if (CanTransmit(session)) ReportError($"fatal Transmit exception: {e}"); }
+        catch (Exception e) { if (CanTransmit(session)) ReportError(TraceCategory.Worker, $"fatal Transmit exception: {e}", session.Transport.EndpointName); }
         finally
         {
             session.Dispose();
-            ReportTrace("ending Transmit thread.", TraceFlags.Detail);
+            ReportTrace(TraceCategory.Worker, "ending Transmit thread.", TraceFlags.Detail, session.Transport.EndpointName);
         }
     }
 
@@ -1198,10 +1203,8 @@ public sealed class SerialChannel : IDisposable
         if (Trace is not null)
         {
             var elapsed = session.Stopwatch.Elapsed.TotalMilliseconds;
-            var attempt = bytePaced
-                ? $"Transmit byte attempt ({elapsed:0} ms since last): {wire[offset]:X2}"
-                : $"Transmit frame attempt ({elapsed:0} ms since last): {BinaryDataFormatter.ToHexBytes(wire.AsSpan(offset, count))}";
-            ReportTrace(attempt, TraceFlags.Detail, session.Transport.EndpointName);
+            ReportTrace(new WriteAttemptTrace(wire.AsSpan(offset, count).ToArray(), offset, wire.Length, bytePaced, elapsed),
+                TraceFlags.Detail, session.Transport.EndpointName);
         }
         var status = session.Transport.WriteBytes(wire, offset, count, out var failure);
         // A failed operation may have transmitted bytes. Apply the configured pacing to the
@@ -1219,7 +1222,7 @@ public sealed class SerialChannel : IDisposable
     private void OnBytesAcquired(TransportSession current, ReadOnlyMemory<byte> bytes)
     {
         if (bytes.IsEmpty || !IsCurrentReceive(current)) return;
-        var trace = Trace is null ? null : $"Acquired: {BinaryDataFormatter.ToHexBytes(bytes.Span)}";
+        var trace = Trace is null ? null : new AcquiredBytesTrace(bytes.ToArray());
         lock (lifecycleLock)
         {
             if (!IsCurrentReceive(current)) return;
@@ -1245,58 +1248,23 @@ public sealed class SerialChannel : IDisposable
             if (settings.HasCheckCode && !message.CheckValid) Telemetry.RecordCheckFailure();
 
             var suppress = SuppressDelivery(message);
-            var errors = !message.FramingValid || (settings.HasCheckCode && !message.CheckValid) ? Error : null;
-            var traces = suppress ? null : Trace;
-            if (errors is null && traces is null) return;
+            var invalid = !message.FramingValid || (settings.HasCheckCode && !message.CheckValid);
+            var handlers = invalid ? Error : Trace;
+            if (handlers is null) return;
+            var timestamp = DateTime.UtcNow;
             var endpoint = current.EndpointName;
-            // DecodedMessage retains its own frame and immutable settings. Defer formatting to the
-            // diagnostic dispatcher, not the receive worker holding the decoder lock.
-            QueueNotification(() => DeliverDecodedDiagnostics(message, endpoint, suppress, errors, traces));
-        }
-    }
-
-    private static void DeliverDecodedDiagnostics(DecodedMessage message, string endpoint, bool suppress,
-        Action<string>? errors, Action<string, TraceFlags>? traces)
-    {
-        var settings = message.Settings;
-        if (errors is not null)
-        {
-            string error;
-            if (!message.FramingValid)
-            {
-                var check = settings.HasCheckCode ? "; configured check could not be validated" : string.Empty;
-                error = $"Receive framing failed: wire bytes {BinaryDataFormatter.ToHexBytes(message.Frame.Span)}{check}";
-            }
-            else
-            {
-                var data = ReceivedDataAdapter.Create(message);
-                var checkCode = data.ReceivedCheckCode?.ToString($"X{data.CheckBytes.Length * 2}") ?? "n/a";
-                error =
-                    $"Receive check failed: " +
-                    $"wire bytes {BinaryDataFormatter.ToHexBytes(data.WireBytes.Span)}, " +
-                    $"check bytes {BinaryDataFormatter.ToHexBytes(data.CheckBytes.Span)}, " +
-                    $"received {checkCode}, " +
-                    $"residue {data.CalculatedResidue?.ToString("X4") ?? "n/a"}, " +
-                    $"expected {data.ExpectedResidue?.ToString("X4") ?? "n/a"}";
-            }
-            if (suppress) error += "; delivery suppressed.";
-            DeliverError(errors, $"SerialChannel @{endpoint} ERROR: {error}");
-        }
-
-        if (traces is not null)
-        {
-            var messageKind = message.FramingValid && (!settings.HasCheckCode || message.CheckValid)
-                ? "message" : "invalid message candidate";
-            var trace = $"Receive {messageKind}: {BinaryDataFormatter.ToEscapedText(message.Payload.Span)}; " +
-                $"wire bytes {BinaryDataFormatter.ToHexBytes(message.Frame.Span)}";
-            DeliverTrace(traces, $"SerialChannel @{endpoint} {trace}", TraceFlags.None);
+            // Retain the decoder's immutable observation; adapt the evidence on the dispatcher,
+            // not on the receive worker holding the decoder lock.
+            QueueNotification(() => DeliverDiagnostic(handlers,
+                new TraceRecord(timestamp, endpoint, TraceFlags.None, invalid,
+                    new ReceivedFrameTrace(ReceivedDataAdapter.Create(message), suppress))));
         }
     }
 
     private void ReportReceiveError(TransportSession current, string message)
     {
         lock (lifecycleLock)
-            if (IsCurrentReceive(current)) ReportError(message, current.EndpointName);
+            if (IsCurrentReceive(current)) ReportError(TraceCategory.Receive, message, current.EndpointName);
     }
 
     private void HandleDecodedMessage(TransportSession current, DecodedMessage message)
@@ -1322,7 +1290,7 @@ public sealed class SerialChannel : IDisposable
             if (!IsCurrentReceive(current) || !ReferenceEquals(pendingProtocolSettings, settings)) return;
             ApplyProtocolSettings(settings);
             pendingProtocolSettings = null;
-            ReportTrace("applied staged protocol settings at message boundary.", TraceFlags.Detail);
+            ReportTrace(new ProtocolSettingsTrace(settings), TraceFlags.Detail, current.EndpointName);
         }
     }
     private void ApplyProtocolSettings(SerialProtocolSettings settings)
@@ -1375,19 +1343,19 @@ public sealed class SerialChannel : IDisposable
     {
         if (!force && lastSignalState == state) return;
         lastSignalState = state;
-        ReportTrace($"signals: {state}", TraceFlags.Detail | TraceFlags.Noisy);
+        ReportTrace(new SignalStateTrace(state), TraceFlags.Detail | TraceFlags.Noisy, port?.EndpointName);
         var handlers = SignalsChanged; if (handlers is null) return;
         QueueNotification(() =>
         {
             foreach (Action<SerialSignalState> handler in handlers.GetInvocationList())
-                try { handler(state); } catch (Exception e) { ReportTrace($"SignalsChanged subscriber exception: {e}", TraceFlags.Detail); }
+                try { handler(state); } catch (Exception e) { ReportTrace(TraceCategory.Subscriber, $"SignalsChanged subscriber exception: {e}", TraceFlags.Detail); }
         });
     }
     private void DispatchData(ReceivedData data, Action<ReceivedData>? handlers)
     {
         if (handlers is null) return;
         foreach (Action<ReceivedData> handler in handlers.GetInvocationList())
-            try { handler(data); } catch (Exception e) { ReportTrace($"DataReceived subscriber exception: {e}", TraceFlags.Detail); }
+            try { handler(data); } catch (Exception e) { ReportTrace(TraceCategory.Subscriber, $"DataReceived subscriber exception: {e}", TraceFlags.Detail); }
     }
     private void Dispatch(EventHandler? handlers, string name)
     {
@@ -1395,39 +1363,31 @@ public sealed class SerialChannel : IDisposable
         QueueNotification(() =>
         {
             foreach (EventHandler handler in handlers.GetInvocationList())
-                try { handler(this, EventArgs.Empty); } catch (Exception e) { ReportTrace($"{name} subscriber exception: {e}", TraceFlags.Detail); }
+                try { handler(this, EventArgs.Empty); } catch (Exception e) { ReportTrace(TraceCategory.Subscriber, $"{name} subscriber exception: {e}", TraceFlags.Detail); }
         });
     }
-    private void ReportTrace(string message, TraceFlags flags = TraceFlags.None) =>
-        ReportTrace(message, flags, PortSettings.PortName);
+    private void ReportTrace(TraceCategory category, string message, TraceFlags flags = TraceFlags.None, string? endpointName = null) =>
+        ReportTrace(new TraceText(category, message), flags, endpointName);
 
-    private void ReportTrace(string message, TraceFlags flags, string endpointName)
+    private void ReportTrace(TraceObservation observation, TraceFlags flags = TraceFlags.None, string? endpointName = null) =>
+        QueueDiagnostic(Trace, observation, flags, false, endpointName ?? PortSettings.PortName);
+
+    private void ReportError(TraceCategory category, string message, string? endpointName = null) =>
+        ReportError(new TraceText(category, message), endpointName);
+
+    private void ReportError(TraceObservation observation, string? endpointName = null) =>
+        QueueDiagnostic(Error, observation, TraceFlags.None, true, endpointName ?? PortSettings.PortName);
+
+    private void QueueDiagnostic(Action<TraceRecord>? handlers, TraceObservation observation, TraceFlags flags, bool error, string endpoint)
     {
-        var handlers = Trace; if (handlers is null) return;
-        var entry = $"SerialChannel @{endpointName} {message}";
-        QueueNotification(() => DeliverTrace(handlers, entry, flags));
+        if (handlers is null) return;
+        var record = new TraceRecord(DateTime.UtcNow, endpoint, flags, error, observation);
+        QueueNotification(() => DeliverDiagnostic(handlers, record));
     }
 
-    private static void DeliverTrace(Action<string, TraceFlags> handlers, string entry, TraceFlags flags)
+    private static void DeliverDiagnostic(Action<TraceRecord> handlers, TraceRecord record)
     {
-        foreach (Action<string, TraceFlags> handler in handlers.GetInvocationList()) try { handler(entry, flags); } catch { }
-    }
-
-    private void ReportError(string message) => ReportError(message, PortSettings.PortName);
-
-    private void ReportError(string message, string endpointName)
-    {
-        var handlers = Error; if (handlers is null) return;
-        var entry = $"SerialChannel @{endpointName} ERROR: {message}";
-        QueueError(handlers, entry);
-    }
-
-    private void QueueError(Action<string> handlers, string entry) =>
-        QueueNotification(() => DeliverError(handlers, entry));
-
-    private static void DeliverError(Action<string> handlers, string entry)
-    {
-        foreach (Action<string> handler in handlers.GetInvocationList()) try { handler(entry); } catch { }
+        foreach (Action<TraceRecord> handler in handlers.GetInvocationList()) try { handler(record); } catch { }
     }
 
     // TryWrite cannot run a reader continuation inline. After disposal, new notifications are ignored.

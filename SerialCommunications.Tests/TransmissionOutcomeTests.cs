@@ -33,9 +33,9 @@ public sealed class TransmissionOutcomeTests
         };
         using var channel = new SerialChannel(new SerialPortSettings("TEST"), factory);
         var traces = new ConcurrentQueue<(string Message, TraceFlags Flags)>();
-        channel.Trace += (message, flags) => traces.Enqueue((message, flags));
+        channel.Trace += record => traces.Enqueue((record.ToString(), record.Flags));
         var errors = new ConcurrentQueue<string>();
-        channel.Error += errors.Enqueue;
+        channel.Error += record => errors.Enqueue(record.ToString());
 
         Assert.False(channel.Command(new byte[] { 0x41 }));
         Assert.True(channel.Connect());
@@ -76,9 +76,9 @@ public sealed class TransmissionOutcomeTests
         using var channel = new SerialChannel(new SerialPortSettings("TEST"), factory);
         var traceEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseTrace = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        channel.Trace += (message, _) =>
+        channel.Trace += record =>
         {
-            if (!message.Contains("received Command", StringComparison.Ordinal)) return;
+            if (record.Observation is not CommandTrace) return;
             traceEntered.TrySetResult();
             releaseTrace.Task.GetAwaiter().GetResult();
         };
@@ -119,8 +119,8 @@ public sealed class TransmissionOutcomeTests
         var transport = factory.Enqueue();
         var owned = new TransportSession(factory, new SerialPortSettings("TEST"));
         Assert.Equal(TransportSession.OperationResult.Succeeded, owned.Acquire());
-        var traces = new List<string>();
-        using var session = new SerialChannel.TxSession(owned, SerialProtocolSettings.None(), (message, _) => traces.Add(message));
+        var traces = new List<TraceObservation>();
+        using var session = new SerialChannel.TxSession(owned, SerialProtocolSettings.None(), (observation, _) => traces.Add(observation));
         var active = new TaskCompletionSource<TransmissionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var queued = new TaskCompletionSource<TransmissionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -139,8 +139,10 @@ public sealed class TransmissionOutcomeTests
             Assert.False(session.TryBeginWrite());
             Assert.Null(session.CompleteCommand(TransmissionStatus.Written));
             Assert.False(session.HaveWork);
-            Assert.Contains("1 queued command(s) abandoned without a write", Assert.Single(traces));
-            Assert.Contains($"in-progress command abandoned (write requested: {writeAuthorized})", Assert.Single(traces));
+            var abandoned = Assert.IsType<AbandonedCommandsTrace>(Assert.Single(traces));
+            Assert.Equal(1, abandoned.QueuedCount);
+            Assert.True(abandoned.HadInProgress);
+            Assert.Equal(writeAuthorized, abandoned.WriteRequested);
             Assert.Equal(0, transport.WriteCalls);
             Assert.Equal(new TransmissionResult(TransmissionStatus.Abandoned, writeAuthorized), await active.Task);
         }

@@ -200,13 +200,14 @@ public sealed class SerialChannelSemanticsTests
         {
             ProtocolSettings = settings
         }, factory);
+        var records = new ConcurrentQueue<TraceRecord>();
         var traces = new ConcurrentQueue<string>();
         var errors = new ConcurrentQueue<string>();
         var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var delivered = 0;
-        channel.Trace += (message, _) => traces.Enqueue(message);
-        channel.Error += errors.Enqueue;
+        channel.Trace += record => { records.Enqueue(record); traces.Enqueue(record.ToString()); };
+        channel.Error += record => { records.Enqueue(record); errors.Enqueue(record.ToString()); };
         channel.DataReceived += _ =>
         {
             Interlocked.Increment(ref delivered);
@@ -238,6 +239,13 @@ public sealed class SerialChannelSemanticsTests
                 TimeSpan.FromSeconds(2)));
             Assert.Contains(traces, entry => entry.StartsWith("SerialChannel @TEST Acquired:", StringComparison.Ordinal) &&
                 entry.EndsWith(BinaryDataFormatter.ToHexBytes([.. valid, .. invalid]), StringComparison.Ordinal));
+            var invalidRecord = Assert.Single(records.Where(r => r.Observation is ReceivedFrameTrace { Suppressed: true }));
+            Assert.True(invalidRecord.IsError);
+            Assert.Equal("TEST", invalidRecord.EndpointName);
+            var candidate = Assert.IsType<ReceivedFrameTrace>(invalidRecord.Observation);
+            Assert.False(candidate.Data.CheckValid);
+            Assert.True(candidate.Data.FramingValid);
+            Assert.Equal(invalid, candidate.Data.WireBytes.ToArray());
             Assert.Equal(3, channel.Telemetry.MessagesReceived);
             Assert.Equal(1, channel.Telemetry.CheckFailures);
             Assert.Equal(1, Volatile.Read(ref delivered));
@@ -245,6 +253,61 @@ public sealed class SerialChannelSemanticsTests
             Assert.Equal(1, Volatile.Read(ref delivered));
         }
         finally { release.TrySetResult(true); }
+    }
+
+    [Fact]
+    public async Task Typed_transmit_diagnostics_retain_frame_and_source_time_while_delivery_is_blocked()
+    {
+        var settings = SerialProtocolSettings.Crc16(TestCrc(), FrameLayout.SPEC, start: [0x02], end: [0x03]);
+        var factory = new FakeSerialTransportFactory();
+        factory.Enqueue();
+        using var channel = new SerialChannel(new SerialChannelConfiguration(new SerialPortSettings("TEST"))
+        {
+            ProtocolSettings = settings
+        }, factory);
+        var records = new ConcurrentQueue<TraceRecord>();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        channel.Trace += record =>
+        {
+            records.Enqueue(record);
+            if (record.Observation is CommandTrace { Accepted: true })
+            {
+                entered.TrySetResult();
+                release.Task.GetAwaiter().GetResult();
+            }
+        };
+        byte[] payload = [0x41, 0x42];
+        var expected = settings.EncodeFrame(payload);
+        DateTime beforeRelease;
+        try
+        {
+            Assert.True(channel.Connect());
+            var submission = channel.CommandAsync(payload);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(TransmissionStatus.Written, (await submission.WaitAsync(TimeSpan.FromSeconds(2))).Status);
+            beforeRelease = DateTime.UtcNow;
+            channel.PortSettings = new SerialPortSettings("FUTURE");
+        }
+        finally { release.TrySetResult(); }
+        Assert.True(SpinWait.SpinUntil(() => records.Any(r => r.Observation is TransmittedFrameTrace), TimeSpan.FromSeconds(2)));
+        var record = Assert.Single(records.Where(r => r.Observation is TransmittedFrameTrace));
+        var frame = Assert.IsType<TransmittedFrameTrace>(record.Observation);
+        Assert.Equal("TEST", record.EndpointName);
+        Assert.Equal(TraceCategory.Transmit, record.Category);
+        Assert.Equal(TraceFlags.None, record.Flags);
+        Assert.False(record.IsError);
+        Assert.Equal(DateTimeKind.Utc, record.TimestampUtc.Kind);
+        Assert.True(record.TimestampUtc <= beforeRelease);
+        Assert.Equal(expected, frame.WireBytes.ToArray());
+        Assert.Equal(new byte[] { 0x02 }, frame.PrefixBytes.ToArray());
+        Assert.Equal(payload, frame.PayloadBytes.ToArray());
+        Assert.Equal(expected[3..], frame.SuffixBytes.ToArray());
+        var attempt = Assert.IsType<WriteAttemptTrace>(Assert.Single(records.Where(r => r.Observation is WriteAttemptTrace)).Observation);
+        Assert.Equal(expected, attempt.Bytes.ToArray());
+        Assert.Equal(0, attempt.Offset);
+        Assert.Equal(expected.Length, attempt.FrameLength);
+        Assert.False(attempt.BytePaced);
     }
 
     [Theory]
@@ -264,7 +327,7 @@ public sealed class SerialChannelSemanticsTests
         }, factory);
         var errors = new ConcurrentQueue<string>();
         var received = new TaskCompletionSource<ReceivedData>(TaskCreationOptions.RunContinuationsAsynchronously);
-        channel.Error += errors.Enqueue;
+        channel.Error += record => errors.Enqueue(record.ToString());
         channel.DataReceived += data => received.TrySetResult(data);
         Assert.True(channel.Connect());
 
@@ -292,7 +355,7 @@ public sealed class SerialChannelSemanticsTests
             ProtocolSettings = SerialProtocolSettings.Crc16(options)
         }, factory);
         var traces = new ConcurrentQueue<string>();
-        channel.Trace += (message, _) => traces.Enqueue(message);
+        channel.Trace += record => traces.Enqueue(record.ToString());
         Assert.True(channel.Connect());
 
         var payload = new byte[] { 0x10, 0x20, 0x31 };
@@ -346,7 +409,7 @@ public sealed class SerialChannelSemanticsTests
         var transport = factory.Enqueue();
         using var channel = new SerialChannel(new SerialPortSettings("TEST", 115200), factory);
         var traces = new ConcurrentQueue<string>();
-        channel.Trace += (message, _) => traces.Enqueue(message);
+        channel.Trace += record => traces.Enqueue(record.ToString());
         Assert.True(channel.Connect());
 
         Assert.True(channel.Command(new byte[] { 0x41, 0x42 }));
@@ -364,9 +427,9 @@ public sealed class SerialChannelSemanticsTests
         transport.WriteException = new IOException("write failed");
         using var channel = new SerialChannel(new SerialPortSettings("TEST", 115200), factory);
         var traces = new ConcurrentQueue<string>();
-        channel.Trace += (message, _) => traces.Enqueue(message);
+        channel.Trace += record => traces.Enqueue(record.ToString());
         var errors = new ConcurrentQueue<string>();
-        channel.Error += errors.Enqueue;
+        channel.Error += record => errors.Enqueue(record.ToString());
         Assert.True(channel.Connect());
 
         Assert.True(channel.Command(new byte[] { 0x41, 0x42 }));
@@ -423,8 +486,8 @@ public sealed class SerialChannelSemanticsTests
         };
         var errors = new ConcurrentQueue<string>();
         var traces = new ConcurrentQueue<string>();
-        channel.Error += errors.Enqueue;
-        channel.Trace += (message, _) => traces.Enqueue(message);
+        channel.Error += record => errors.Enqueue(record.ToString());
+        channel.Trace += record => traces.Enqueue(record.ToString());
         Assert.True(channel.Connect());
 
         try
@@ -486,8 +549,8 @@ public sealed class SerialChannelSemanticsTests
         using var channel = new SerialChannel(new SerialPortSettings("TEST", 115200), factory);
         var errors = new ConcurrentQueue<string>();
         var traces = new ConcurrentQueue<(string Message, TraceFlags Flags)>();
-        channel.Error += errors.Enqueue;
-        channel.Trace += (message, flags) => traces.Enqueue((message, flags));
+        channel.Error += record => errors.Enqueue(record.ToString());
+        channel.Trace += record => traces.Enqueue((record.ToString(), record.Flags));
         channel.Connected += (_, _) => throw new InvalidOperationException("consumer bug");
         var connected = 0;
         channel.Connected += (_, _) => Interlocked.Increment(ref connected);

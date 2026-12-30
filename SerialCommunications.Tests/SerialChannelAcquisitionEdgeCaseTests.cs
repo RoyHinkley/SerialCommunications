@@ -65,7 +65,7 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
         var errors = new ConcurrentQueue<string>();
         var connected = 0;
         var disconnecting = 0;
-        device.Error += errors.Enqueue;
+        device.Error += record => errors.Enqueue(record.ToString());
         device.Connected += (_, _) => Interlocked.Increment(ref connected);
         device.Disconnecting += (_, _) => Interlocked.Increment(ref disconnecting);
 
@@ -138,7 +138,7 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
         blocked.OpenGate = gate;
         using var device = new SerialChannel(Settings(), factory);
         var errors = new ConcurrentQueue<string>();
-        device.Error += errors.Enqueue;
+        device.Error += record => errors.Enqueue(record.ToString());
 
         var first = Task.Run(device.Connect);
         Assert.True(blocked.OpenEntered.Wait(TimeSpan.FromSeconds(2)));
@@ -160,7 +160,7 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
         factory.Enqueue();
         using var device = new SerialChannel(Settings(), factory);
         var errors = new ConcurrentQueue<string>();
-        device.Error += errors.Enqueue;
+        device.Error += record => errors.Enqueue(record.ToString());
 
         Assert.True(device.Connect());
         Assert.False(device.Connect());
@@ -299,7 +299,7 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
         using var device = new SerialChannel(Settings(), factory);
         var errors = new List<string>();
         var sync = new object();
-        device.Error += message => { lock (sync) errors.Add(message); };
+        device.Error += record => { lock (sync) errors.Add(record.ToString()); };
 
         var first = Task.Run(device.Connect);
         Assert.True(abandoned.OpenEntered.Wait(TimeSpan.FromSeconds(2)));
@@ -426,7 +426,7 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
         recovery.OpenGate = gate;
         using var device = new SerialChannel(Settings(), factory) { RecoveryPolicy = FastRecovery() };
         var errors = new ConcurrentQueue<string>();
-        device.Error += errors.Enqueue;
+        device.Error += record => errors.Enqueue(record.ToString());
 
         Assert.False(device.Connect());
         Assert.True(recovery.OpenEntered.Wait(TimeSpan.FromSeconds(2)));
@@ -458,7 +458,7 @@ public sealed class SerialChannelAcquisitionEdgeCaseTests
             new TransportSession.AcquisitionTimeouts(deadline, deadline, deadline, deadline))
             { RecoveryPolicy = FastRecovery() };
         var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        device.Error += errors.Enqueue;
+        device.Error += record => errors.Enqueue(record.ToString());
 
         try
         {

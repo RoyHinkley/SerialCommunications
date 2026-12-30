@@ -109,10 +109,10 @@ public sealed class SerialChannelStuckWriteIsolationTests
         var traceEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseTrace = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        device.Error += errors.Enqueue;
-        device.Trace += (message, _) =>
+        device.Error += record => errors.Enqueue(record.ToString());
+        device.Trace += record =>
         {
-            if (!message.Contains("Transmit byte", StringComparison.Ordinal)) return;
+            if (record.Observation is not WriteAttemptTrace { BytePaced: true }) return;
             traceEntered.TrySetResult();
             releaseTrace.Task.GetAwaiter().GetResult();
         };
@@ -154,7 +154,7 @@ public sealed class SerialChannelStuckWriteIsolationTests
             TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2));
         using var device = new SerialChannel(Settings(), factory, mediationTimeouts: deadlines) { RecoveryPolicy = FastRecovery() };
         var errors = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        device.Error += errors.Enqueue;
+        device.Error += record => errors.Enqueue(record.ToString());
 
         try
         {

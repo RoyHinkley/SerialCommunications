@@ -166,6 +166,8 @@ public sealed record SerialProtocolSettings
         };
     }
 
+    internal int TransmitPrefixLength => Layout is FrameLayout.SP or FrameLayout.SPE or FrameLayout.SPC or FrameLayout.SPEC ? start.Length : 0;
+
     internal bool UsesSameFramingStrategyAs(SerialProtocolSettings other)
     {
         ArgumentNullException.ThrowIfNull(other);

@@ -1,6 +1,6 @@
 namespace SerialCommunications.Serial;
 
-/// <summary>Advisory characteristics attached to a human-readable serial diagnostic trace.</summary>
+/// <summary>Advisory characteristics attached to a serial diagnostic record.</summary>
 /// <remarks>
 /// Flags describe presentation characteristics rather than severity. Consumers decide independently whether
 /// to include detailed and noisy entries; an entry may carry both flags.
