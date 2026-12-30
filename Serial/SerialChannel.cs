@@ -83,10 +83,13 @@ public sealed class SerialChannel : IDisposable
     public event Action<SerialSignalState>? SignalsChanged;
 
     /// <summary>Human-readable operational and diagnostic trace stream, separate from <see cref="Error"/>.</summary>
+    /// <remarks>Receive-message observations preserve the full recognized wire frame and are admitted at decoding,
+    /// independently of consumer delivery. A trace does not imply that a DataReceived subscriber has run.</remarks>
     public event Action<string, TraceFlags>? Trace;
 
     /// <summary>Separate notification of communications-layer errors and rejected operations reported as errors.</summary>
-    /// <remarks>Error messages are not duplicated in <see cref="Trace"/>. Subscribe to both for the complete diagnostic record.</remarks>
+    /// <remarks>Error messages are not duplicated in <see cref="Trace"/>. Subscribe to both for the complete diagnostic record.
+    /// Framing and check failures are admitted at decoding even when the candidate is suppressed from DataReceived.</remarks>
     public event Action<string>? Error;
 
     /// <summary>Elapsed milliseconds since the current transmit session's last returned write attempt or session start.</summary>
@@ -1216,62 +1219,96 @@ public sealed class SerialChannel : IDisposable
     private void OnBytesAcquired(TransportSession current, ReadOnlyMemory<byte> bytes)
     {
         if (bytes.IsEmpty || !IsCurrentReceive(current)) return;
-        var trace = $"Acquired: {BinaryDataFormatter.ToHexBytes(bytes.Span)}";
+        var trace = Trace is null ? null : $"Acquired: {BinaryDataFormatter.ToHexBytes(bytes.Span)}";
         lock (lifecycleLock)
         {
             if (!IsCurrentReceive(current)) return;
             Telemetry.RecordBytesReceived(bytes.Length);
             rxSw.Restart();
-            ReportTrace(trace, TraceFlags.Detail);
+            if (trace is not null) ReportTrace(trace, TraceFlags.Detail, current.EndpointName);
         }
     }
 
+    private static bool SuppressDelivery(DecodedMessage message) =>
+        message.Settings.HasCheckCode && !message.CheckValid && message.Settings.SuppressInvalidMessages;
+
     private void OnMessageDecoded(TransportSession current, DecodedMessage message)
     {
-        // Account at decode time, independent of the progress of the arbitrary receive consumer.
+        // These are decoding observations, not consumer-delivery observations. Admit them with
+        // telemetry while the session is current, before the independent receive dispatcher can
+        // stall or discard its backlog on retirement.
         lock (lifecycleLock)
         {
             if (!IsCurrentReceive(current)) return;
+            var settings = message.Settings;
             Telemetry.RecordMessageReceived();
-            if (message.Settings.HasCheckCode && !message.CheckValid) Telemetry.RecordCheckFailure();
+            if (settings.HasCheckCode && !message.CheckValid) Telemetry.RecordCheckFailure();
+
+            var suppress = SuppressDelivery(message);
+            var errors = !message.FramingValid || (settings.HasCheckCode && !message.CheckValid) ? Error : null;
+            var traces = suppress ? null : Trace;
+            if (errors is null && traces is null) return;
+            var endpoint = current.EndpointName;
+            // DecodedMessage retains its own frame and immutable settings. Defer formatting to the
+            // diagnostic dispatcher, not the receive worker holding the decoder lock.
+            QueueNotification(() => DeliverDecodedDiagnostics(message, endpoint, suppress, errors, traces));
+        }
+    }
+
+    private static void DeliverDecodedDiagnostics(DecodedMessage message, string endpoint, bool suppress,
+        Action<string>? errors, Action<string, TraceFlags>? traces)
+    {
+        var settings = message.Settings;
+        if (errors is not null)
+        {
+            string error;
+            if (!message.FramingValid)
+            {
+                var check = settings.HasCheckCode ? "; configured check could not be validated" : string.Empty;
+                error = $"Receive framing failed: wire bytes {BinaryDataFormatter.ToHexBytes(message.Frame.Span)}{check}";
+            }
+            else
+            {
+                var data = ReceivedDataAdapter.Create(message);
+                var checkCode = data.ReceivedCheckCode?.ToString($"X{data.CheckBytes.Length * 2}") ?? "n/a";
+                error =
+                    $"Receive check failed: " +
+                    $"wire bytes {BinaryDataFormatter.ToHexBytes(data.WireBytes.Span)}, " +
+                    $"check bytes {BinaryDataFormatter.ToHexBytes(data.CheckBytes.Span)}, " +
+                    $"received {checkCode}, " +
+                    $"residue {data.CalculatedResidue?.ToString("X4") ?? "n/a"}, " +
+                    $"expected {data.ExpectedResidue?.ToString("X4") ?? "n/a"}";
+            }
+            if (suppress) error += "; delivery suppressed.";
+            DeliverError(errors, $"SerialChannel @{endpoint} ERROR: {error}");
+        }
+
+        if (traces is not null)
+        {
+            var messageKind = message.FramingValid && (!settings.HasCheckCode || message.CheckValid)
+                ? "message" : "invalid message candidate";
+            var trace = $"Receive {messageKind}: {BinaryDataFormatter.ToEscapedText(message.Payload.Span)}; " +
+                $"wire bytes {BinaryDataFormatter.ToHexBytes(message.Frame.Span)}";
+            DeliverTrace(traces, $"SerialChannel @{endpoint} {trace}", TraceFlags.None);
         }
     }
 
     private void ReportReceiveError(TransportSession current, string message)
     {
         lock (lifecycleLock)
-            if (IsCurrentReceive(current)) ReportError(message);
+            if (IsCurrentReceive(current)) ReportError(message, current.EndpointName);
     }
 
     private void HandleDecodedMessage(TransportSession current, DecodedMessage message)
     {
-        if (!IsCurrentReceive(current)) return;
-        var settings = message.Settings;
+        if (!IsCurrentReceive(current) || SuppressDelivery(message)) return;
         var data = ReceivedDataAdapter.Create(message);
-        string? checkError = null;
-        var suppress = settings.HasCheckCode && !message.CheckValid && settings.SuppressInvalidMessages;
-        if (settings.HasCheckCode && !message.CheckValid)
-        {
-            var checkCode = data.ReceivedCheckCode?.ToString($"X{data.CheckBytes.Length * 2}") ?? "n/a";
-            checkError =
-                $"Receive check failed: " +
-                $"wire bytes {BinaryDataFormatter.ToHexBytes(data.WireBytes.Span)}, " +
-                $"check bytes {BinaryDataFormatter.ToHexBytes(data.CheckBytes.Span)}, " +
-                $"received {checkCode}, " +
-                $"residue {data.CalculatedResidue:X4}, " +
-                $"expected {data.ExpectedResidue:X4}";
-        }
-
-        var trace = suppress ? null : $"Receive message: {BinaryDataFormatter.ToEscapedText(data.PayloadBytes.Span)}";
         Action<ReceivedData>? handlers;
         lock (lifecycleLock)
         {
-            // Adaptation and formatting may have run concurrently with retirement. Admit diagnostics
-            // and delivery only for the current session, without ever invoking handlers under the lock.
+            // Adaptation may have run concurrently with retirement. Admit delivery only for
+            // the current session, without ever invoking handlers under the lock.
             if (!IsCurrentReceive(current)) return;
-            if (checkError is not null) ReportError(checkError);
-            if (suppress) return;
-            if (trace is not null) ReportTrace(trace);
             handlers = DataReceived;
         }
         // A delivery admitted before retirement may finish afterward. Pending deliveries are abandoned.
@@ -1368,10 +1405,12 @@ public sealed class SerialChannel : IDisposable
     {
         var handlers = Trace; if (handlers is null) return;
         var entry = $"SerialChannel @{endpointName} {message}";
-        QueueNotification(() =>
-        {
-            foreach (Action<string, TraceFlags> handler in handlers.GetInvocationList()) try { handler(entry, flags); } catch { }
-        });
+        QueueNotification(() => DeliverTrace(handlers, entry, flags));
+    }
+
+    private static void DeliverTrace(Action<string, TraceFlags> handlers, string entry, TraceFlags flags)
+    {
+        foreach (Action<string, TraceFlags> handler in handlers.GetInvocationList()) try { handler(entry, flags); } catch { }
     }
 
     private void ReportError(string message) => ReportError(message, PortSettings.PortName);
@@ -1383,12 +1422,12 @@ public sealed class SerialChannel : IDisposable
         QueueError(handlers, entry);
     }
 
-    private void QueueError(Action<string> handlers, string entry)
+    private void QueueError(Action<string> handlers, string entry) =>
+        QueueNotification(() => DeliverError(handlers, entry));
+
+    private static void DeliverError(Action<string> handlers, string entry)
     {
-        QueueNotification(() =>
-        {
-            foreach (Action<string> handler in handlers.GetInvocationList()) try { handler(entry); } catch { }
-        });
+        foreach (Action<string> handler in handlers.GetInvocationList()) try { handler(entry); } catch { }
     }
 
     // TryWrite cannot run a reader continuation inline. After disposal, new notifications are ignored.

@@ -190,6 +190,98 @@ public sealed class SerialChannelSemanticsTests
     }
 
     [Fact]
+    public void Receive_diagnostics_are_not_delayed_or_discarded_by_a_blocked_data_subscriber()
+    {
+        var settings = SerialProtocolSettings.Crc16(TestCrc(), FrameLayout.PEC, end: new byte[] { 0x03 },
+            suppressInvalidMessages: true);
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        using var channel = new SerialChannel(new SerialChannelConfiguration(new SerialPortSettings("TEST"))
+        {
+            ProtocolSettings = settings
+        }, factory);
+        var traces = new ConcurrentQueue<string>();
+        var errors = new ConcurrentQueue<string>();
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delivered = 0;
+        channel.Trace += (message, _) => traces.Enqueue(message);
+        channel.Error += errors.Enqueue;
+        channel.DataReceived += _ =>
+        {
+            Interlocked.Increment(ref delivered);
+            if (entered.TrySetResult(true)) release.Task.GetAwaiter().GetResult();
+        };
+
+        try
+        {
+            Assert.True(channel.Connect());
+            transport.EnqueueReceived(settings.EncodeFrame([0x41]));
+            transport.RaiseDataReceived();
+            Assert.True(entered.Task.Wait(TimeSpan.FromSeconds(2)));
+
+            // Subsequent acquisitions must continue to diagnose messages even though delivery is blocked.
+            // Editing settings for a future acquisition must not mislabel the active endpoint.
+            channel.PortSettings = new SerialPortSettings("FUTURE");
+            var valid = settings.EncodeFrame([0x42]);
+            var invalid = settings.EncodeFrame([0x43]);
+            invalid[^1] ^= 1;
+            transport.EnqueueReceived([.. valid, .. invalid]);
+            transport.RaiseDataReceived();
+
+            Assert.True(SpinWait.SpinUntil(() =>
+                traces.Any(entry => entry.StartsWith("SerialChannel @TEST Receive message:", StringComparison.Ordinal) &&
+                    entry.EndsWith($"wire bytes {BinaryDataFormatter.ToHexBytes(valid)}", StringComparison.Ordinal)) &&
+                errors.Any(entry => entry.StartsWith("SerialChannel @TEST ERROR: Receive check failed:", StringComparison.Ordinal) &&
+                    entry.Contains($"wire bytes {BinaryDataFormatter.ToHexBytes(invalid)},", StringComparison.Ordinal) &&
+                    entry.EndsWith("delivery suppressed.", StringComparison.Ordinal)),
+                TimeSpan.FromSeconds(2)));
+            Assert.Contains(traces, entry => entry.StartsWith("SerialChannel @TEST Acquired:", StringComparison.Ordinal) &&
+                entry.EndsWith(BinaryDataFormatter.ToHexBytes([.. valid, .. invalid]), StringComparison.Ordinal));
+            Assert.Equal(3, channel.Telemetry.MessagesReceived);
+            Assert.Equal(1, channel.Telemetry.CheckFailures);
+            Assert.Equal(1, Volatile.Read(ref delivered));
+            Assert.True(channel.Disconnect());
+            Assert.Equal(1, Volatile.Read(ref delivered));
+        }
+        finally { release.TrySetResult(true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Incomplete_framing_is_reported_as_such_with_exact_bytes(bool withCheck)
+    {
+        var settings = withCheck
+            ? SerialProtocolSettings.Crc16(TestCrc(), FrameLayout.PEC, end: new byte[] { 0x03 })
+            : SerialProtocolSettings.None(FrameLayout.PE, end: new byte[] { 0x03 });
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        using var channel = new SerialChannel(new SerialChannelConfiguration(new SerialPortSettings("TEST"))
+        {
+            ProtocolSettings = settings,
+            MaximumMillisecondsSilenceInMessage = 5
+        }, factory);
+        var errors = new ConcurrentQueue<string>();
+        var received = new TaskCompletionSource<ReceivedData>(TaskCreationOptions.RunContinuationsAsynchronously);
+        channel.Error += errors.Enqueue;
+        channel.DataReceived += data => received.TrySetResult(data);
+        Assert.True(channel.Connect());
+
+        byte[] partial = [0x41, 0x42];
+        transport.EnqueueReceived(partial);
+        transport.RaiseDataReceived();
+        Assert.True(SpinWait.SpinUntil(() => errors.Any(entry =>
+            entry.Contains("Receive framing failed: wire bytes 41 42", StringComparison.Ordinal)), TimeSpan.FromSeconds(2)));
+        Assert.True(received.Task.Wait(TimeSpan.FromSeconds(2)));
+        Assert.False(received.Task.Result.FramingValid);
+        Assert.Equal(partial, received.Task.Result.WireBytes.ToArray());
+        Assert.Equal(withCheck ? (bool?)false : null, received.Task.Result.CheckValid);
+        Assert.Equal(withCheck ? 1 : 0, channel.Telemetry.CheckFailures);
+        Assert.DoesNotContain(errors, entry => entry.Contains("Receive check failed:", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Crc_check_is_applied_to_transmitted_message()
     {
         var options = TestCrc();
