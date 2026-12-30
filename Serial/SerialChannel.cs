@@ -529,17 +529,17 @@ public sealed class SerialChannel : IDisposable
             ThrowIfDisposed();
             if (retirement is not null)
             {
-                ReportError(TraceCategory.Connection, "Connect requested while the channel is retiring its previous session.");
+                ReportError(TraceCategory.Connection, "Connect requested while the channel is retiring its previous session.", retirement.Transport.EndpointName);
                 return false;
             }
             if (ConnectionState == SerialConnectionState.Connecting || acquisitionAttempt is not null)
             {
-                ReportError(TraceCategory.Connection, "Connect requested while the channel is already connecting.");
+                ReportError(TraceCategory.Connection, "Connect requested while the channel is already connecting.", acquisitionAttempt?.Transport.EndpointName);
                 return false;
             }
             if (ConnectionState == SerialConnectionState.Connected)
             {
-                ReportError(TraceCategory.Connection, "Connect requested while the channel is already connected.");
+                ReportError(TraceCategory.Connection, "Connect requested while the channel is already connected.", port?.EndpointName);
                 return false;
             }
             ConnectionRequested = true;
@@ -569,6 +569,7 @@ public sealed class SerialChannel : IDisposable
 
     private AcquisitionAttempt? StartAcquisition(bool recovery)
     {
+        var settings = PortSettings;
         retiredSessions.RemoveWhere(s => s.RetirementComplete);
         var maximum = MaximumOutstandingAbandonedSessions;
         if (retiredSessions.Count > maximum)
@@ -578,7 +579,7 @@ public sealed class SerialChannel : IDisposable
             var report = !capacityExhausted || !recovery;
             capacityExhausted = true;
             if (report)
-                ReportError(TraceCategory.Transport, $"acquisition suspended: {retiredSessions.Count} retired sessions with outstanding work exceed the configured tolerance of {maximum}.");
+                ReportError(TraceCategory.Transport, $"acquisition suspended: {retiredSessions.Count} retired sessions with outstanding work exceed the configured tolerance of {maximum}.", settings.PortName);
             return null;
         }
         capacityExhausted = false;
@@ -588,13 +589,13 @@ public sealed class SerialChannel : IDisposable
             Telemetry.RecordRecoveryAttempt();
         }
         ConnectionState = SerialConnectionState.Connecting;
-        if (!recovery) ReportTrace(TraceCategory.Connection, "connecting...");
+        if (!recovery) ReportTrace(TraceCategory.Connection, "connecting...", endpointName: settings.PortName);
         else
             ReportTrace(new RecoveryTrace(TraceRecoveryStage.Attempt, RecoveryAttempts, recoverySw.Elapsed),
-                TraceFlags.Detail | (repeatedRecoveryFailures >= 3 ? TraceFlags.Noisy : TraceFlags.None));
+                TraceFlags.Detail | (repeatedRecoveryFailures >= 3 ? TraceFlags.Noisy : TraceFlags.None), settings.PortName);
         try
         {
-            var attempt = new AcquisitionAttempt(CreateTransportSession(), recovery);
+            var attempt = new AcquisitionAttempt(CreateTransportSession(settings), recovery);
             acquisitionAttempt = attempt;
             _ = StartThread(() => AcquireTransport(attempt), "transport_acquisition");
             return attempt;
@@ -612,14 +613,14 @@ public sealed class SerialChannel : IDisposable
             acquisitionAttempt = null;
             ConnectionState = SerialConnectionState.Unavailable;
             if (!recovery) BeginRecoveryPeriod();
-            if (recovery) RecordRecoveryFailure(e); else ReportError(TraceCategory.Connection, $"Connect failed: {e}");
+            if (recovery) RecordRecoveryFailure(e, settings.PortName);
+            else ReportError(new TraceText(TraceCategory.Connection, "Connect failed", e), settings.PortName);
             return null;
         }
     }
 
-    private TransportSession CreateTransportSession()
+    private TransportSession CreateTransportSession(SerialPortSettings settings)
     {
-        var settings = PortSettings;
         var session = new TransportSession(transportFactory, settings, acquisitionTimeouts, mediationTimeouts,
             (observation, flags, error) => QueueDiagnostic(error ? Error : Trace, observation, flags, error, settings.PortName),
             () => Trace is not null);
@@ -802,6 +803,7 @@ public sealed class SerialChannel : IDisposable
             if (disposed && retirement is null) return true;
             if (disposing) disposed = true; // Reject new work as soon as permanent disposal is requested.
             ConnectionRequested = false;
+            var endpoint = port?.EndpointName ?? acquisitionAttempt?.Transport.EndpointName ?? retirement?.Transport.EndpointName ?? PortSettings.PortName;
             AbandonAcquisition();
             StopConnectionMaintenance();
 
@@ -811,8 +813,8 @@ public sealed class SerialChannel : IDisposable
                 if (port is null)
                 {
                     if (!disposed && ConnectionState == SerialConnectionState.Disconnected) return true;
-                    if (!disposed) ReportTrace(TraceCategory.Connection, "disconnecting...");
-                    FinishConnectionState();
+                    if (!disposed) ReportTrace(TraceCategory.Connection, "disconnecting...", endpointName: endpoint);
+                    FinishConnectionState(endpoint);
                     return true;
                 }
                 ReportTrace(TraceCategory.Connection, "disconnecting...", endpointName: port.EndpointName);

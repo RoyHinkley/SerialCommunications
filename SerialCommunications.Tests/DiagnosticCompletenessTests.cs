@@ -14,8 +14,10 @@ public sealed class DiagnosticCompletenessTests
         using var channel = new SerialChannel(settings, factory);
         var records = new ConcurrentQueue<TraceRecord>();
         channel.Trace += records.Enqueue;
+        channel.Error += records.Enqueue;
         Assert.True(channel.Connect());
         channel.PortSettings = new SerialPortSettings("FUTURE");
+        Assert.False(channel.Connect());
         Assert.True(channel.Disconnect());
         Assert.True(SpinWait.SpinUntil(() => records.Any(r => r.Observation is TransportOperationTrace
         { Operation: "dispose", Stage: TransportOperationStage.Returned }), TimeSpan.FromSeconds(2)));
@@ -30,6 +32,7 @@ public sealed class DiagnosticCompletenessTests
                 return (observation.Operation, observation.Stage);
             }));
         Assert.Equal(1, transport.DisposeCalls);
+        Assert.Equal("TEST", Assert.Single(records.Where(r => r.IsError)).EndpointName);
         Assert.Contains(records, r => r.Observation is ProtocolSettingsTrace { Stage: ProtocolSettingsStage.Applied });
     }
 
