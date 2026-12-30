@@ -150,6 +150,13 @@ public sealed class SerialChannel : IDisposable
     private int maximumOutstandingAbandonedSessions = 1;
     private volatile bool capacityExhausted;
     private readonly object lifecycleLock = new();
+    /// <summary>Completes when the shared lifecycle, signal and diagnostic dispatcher has finished
+    /// delivering all notifications admitted before permanent disposal.</summary>
+    /// <remarks>Dispose does not wait for this task. A blocked subscriber may prevent completion;
+    /// consumers that need orderly journal closure should wait with their own finite timeout.
+    /// Does not include the independent receive-data dispatcher or late abandoned native work.</remarks>
+    public Task NotificationDeliveryCompleted { get; }
+
     private readonly Channel<Action> notifications = Channel.CreateUnbounded<Action>(new UnboundedChannelOptions
     {
         SingleReader = true,
@@ -408,7 +415,7 @@ public sealed class SerialChannel : IDisposable
         this.mediationTimeouts = mediationTimeouts;
         this.beforeWorkerStart = beforeWorkerStart;
         var reader = notifications.Reader;
-        _ = Task.Run(() => DeliverNotifications(reader));
+        NotificationDeliveryCompleted = Task.Run(() => DeliverNotifications(reader));
     }
     internal SerialChannel(SerialChannelConfiguration configuration, ISerialTransportFactory transportFactory)
         : this((configuration ?? throw new ArgumentNullException(nameof(configuration))).PortSettings, transportFactory)

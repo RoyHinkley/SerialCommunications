@@ -68,12 +68,13 @@ public sealed class SerialChannelTransportLifecycleTests
             await Task.Run(device.Dispose).WaitAsync(TimeSpan.FromSeconds(3));
             Assert.Equal(SerialConnectionState.Disposed, device.ConnectionState);
             Assert.Equal(new[] { "connected" }, delivered.ToArray());
+            Assert.False(device.NotificationDeliveryCompleted.IsCompleted);
             Assert.Equal(1, transport.CloseCalls);
             Assert.Equal(1, transport.DisposeCalls);
         }
         finally { release.TrySetResult(); }
 
-        Assert.True(SpinWait.SpinUntil(() => delivered.Count == 2, TimeSpan.FromSeconds(2)));
+        await device.NotificationDeliveryCompleted.WaitAsync(TimeSpan.FromSeconds(2));
         Assert.Equal(new[] { "connected", "disconnecting" }, delivered.ToArray());
     }
 
