@@ -8,7 +8,10 @@ public sealed class SerialMessagePipelineTests
     [Fact]
     public async Task Raw_read_observation_precedes_decoder_gate_and_survives_its_timeout()
     {
-        using var owned = new AcquiredFakeSession();
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        var session = new TransportSession(factory, new SerialPortSettings("TEST"));
+        Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
         var settings = SerialProtocolSettings.None(FrameLayout.PE, end: [0x03]);
         using var gateEntered = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
@@ -16,32 +19,43 @@ public sealed class SerialMessagePipelineTests
         byte[]? observed = null;
         var ordered = 0;
         var delivered = 0;
-        using var pipeline = new SerialMessagePipeline(owned.Session, settings.CreateMessageDecoder(),
+        using var pipeline = new SerialMessagePipeline(session, settings.CreateMessageDecoder(),
             _ => Interlocked.Increment(ref delivered), () => TimeSpan.FromMilliseconds(100),
             bytesAcquired: _ => Interlocked.Increment(ref ordered),
             rawBytesAcquired: bytes => { observed = bytes.ToArray(); raw.Set(); });
 
-        var stage = Task.Run(() => pipeline.StageDecoder(settings.CreateMessageDecoder(), admit: () =>
+        var stage = Task.Factory.StartNew(() => pipeline.StageDecoder(settings.CreateMessageDecoder(), admit: () =>
         {
             gateEntered.Set();
             release.Wait();
             return false;
-        }));
+        }), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         try
         {
             Assert.True(gateEntered.Wait(TimeSpan.FromSeconds(2)));
             byte[] wire = [0x41, 0x03];
-            owned.Transport.EnqueueReceived(wire);
+            transport.EnqueueReceived(wire);
             pipeline.SignalDataAvailable();
             Assert.True(raw.Wait(TimeSpan.FromSeconds(2)));
             Assert.Equal(wire, observed);
             Assert.Equal(0, Volatile.Read(ref ordered));
-            Assert.True(owned.Session.QuarantineSignal.WaitOne(TimeSpan.FromSeconds(4)));
+            Assert.True(session.QuarantineSignal.WaitOne(TimeSpan.FromSeconds(4)));
             Assert.Equal(0, Volatile.Read(ref delivered));
             Assert.Equal(0, Volatile.Read(ref ordered));
         }
-        finally { release.Set(); }
-        Assert.False(await stage.WaitAsync(TimeSpan.FromSeconds(2)));
+        finally
+        {
+            release.Set();
+            try
+            {
+                Assert.False(await stage.WaitAsync(TimeSpan.FromSeconds(2)));
+                pipeline.RequestStop();
+                Assert.True(pipeline.WaitForReceiveExit(TimeSpan.FromSeconds(2)));
+                Assert.Equal(TransportSession.OperationResult.Quarantined,
+                    session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
+            }
+            finally { session.FinishRetirement(); }
+        }
     }
 
     [Fact]

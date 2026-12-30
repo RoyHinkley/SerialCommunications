@@ -28,12 +28,18 @@ public sealed class MessageDispatchQueueTests
         dispatch.Consume(new byte[] { 0x11, 0x03 });
         Assert.True(entered.Wait(TimeSpan.FromSeconds(2)));
 
-        var completed = Task.Run(() => dispatch.Consume(new byte[] { 0x22, 0x03 }))
-            .Wait(TimeSpan.FromSeconds(1));
+        try
+        {
+            // Exercise actual decoding independence, not the availability of a pool worker
+            // while other parallel tests deliberately block threads.
+            var completed = Task.Factory.StartNew(() => dispatch.Consume(new byte[] { 0x22, 0x03 }),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)
+                .Wait(TimeSpan.FromSeconds(1));
 
-        Assert.True(completed);
-        Assert.Equal(1, Volatile.Read(ref delivered));
-        release.Set();
+            Assert.True(completed);
+            Assert.Equal(1, Volatile.Read(ref delivered));
+        }
+        finally { release.Set(); }
         Assert.True(secondDelivered.Wait(TimeSpan.FromSeconds(2)));
         Assert.Equal(2, Volatile.Read(ref delivered));
     }
