@@ -26,7 +26,6 @@ internal static class ExternalCallGuard
         Exception? error = null;
         var worker = new Thread(() =>
         {
-            System.Diagnostics.Debug.WriteLine($"[HANG] {DateTime.UtcNow:O} guard {threadName} entered; thread={Environment.CurrentManagedThreadId}, background={Thread.CurrentThread.IsBackground}");
             Exception? failure = null;
             try { operation(); }
             catch (Exception ex) { failure = ex; }
@@ -40,7 +39,6 @@ internal static class ExternalCallGuard
                         completed.Set();
                     }
                 }
-                System.Diagnostics.Debug.WriteLine($"[HANG] {DateTime.UtcNow:O} guard {threadName} exiting; thread={Environment.CurrentManagedThreadId}, failure={failure?.GetType().Name}");
             }
         })
         {
