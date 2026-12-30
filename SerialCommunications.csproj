@@ -6,6 +6,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>SerialCommunications</RootNamespace>
     <AssemblyName>SerialCommunications</AssemblyName>
+    <Version>0.0.0-dev</Version>
+    <PackageId>SerialCommunications</PackageId>
+    <Description>Reusable .NET serial communications, framing, recovery and diagnostics.</Description>
+    <RepositoryUrl>https://github.com/RoyHinkley/SerialCommunications</RepositoryUrl>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
