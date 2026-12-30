@@ -105,12 +105,7 @@ internal sealed class SerialPortTransport : ISerialTransport
     public bool CDHolding => port.CDHolding;
 
     public void Open() => port.Open();
-    public void Close()
-    {
-        System.Diagnostics.Debug.WriteLine($"[HANG] {DateTime.UtcNow:O} {portName} before SerialPort.Close; thread={Environment.CurrentManagedThreadId}, background={Thread.CurrentThread.IsBackground}");
-        port.Close();
-        System.Diagnostics.Debug.WriteLine($"[HANG] {DateTime.UtcNow:O} {portName} after SerialPort.Close; thread={Environment.CurrentManagedThreadId}");
-    }
+    public void Close() => port.Close();
     public void DiscardOutBuffer() => port.DiscardOutBuffer();
     public void DiscardInBuffer() => port.DiscardInBuffer();
     public int Read(byte[] buffer, int offset, int count) => port.Read(buffer, offset, count);
