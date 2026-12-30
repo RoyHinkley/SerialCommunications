@@ -95,91 +95,81 @@ public sealed class SerialPortFlowControlIntegrationTests
             Assert.Skip("Set SERIAL_TEST_BLOCKED_WRITE_DIAGNOSTIC=1 for the isolated blocked-write diagnostic test.");
 
         var hardware = RequireFlowControlHardware();
-        var peer = OpenPeer(hardware.PeerPort);
+        using var peer = OpenPeer(hardware.PeerPort);
+        peer.RtsEnable = false;
+
+        var dut = CreateFlowControlledDut(hardware.DutPort);
+        var observations = new ConcurrentQueue<TraceRecord>();
+        var signals = new TaskCompletionSource<SerialSignalState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writeStarted = new TaskCompletionSource<TraceRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Observe(TraceRecord record)
+        {
+            observations.Enqueue(record);
+            if (record.Observation is SignalStateTrace signal)
+                signals.TrySetResult(signal.State);
+            if (record.Observation is TransportOperationTrace { Operation: "write", Stage: TransportOperationStage.Starting })
+                writeStarted.TrySetResult(record);
+        }
+
+        dut.Trace += Observe;
+        dut.Error += Observe;
+        Task<TransmissionResult>? command = null;
+        TraceRecord? start = null;
+        TimeSpan shutdownElapsed = default;
         try
         {
-            peer.RtsEnable = false;
+            Assert.True(dut.Connect());
+            var initial = await signals.Task.WaitAsync(OperationTimeout);
+            Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: {hardware.DutPort} initial signals: {initial}; {hardware.PeerPort} RTS commanded low.");
+            Assert.False(initial.Cts, "Invalid test setup: DUT CTS was not observed low.");
+            Assert.Null(initial.Rts);
 
-            var dut = CreateFlowControlledDut(hardware.DutPort);
-            var observations = new ConcurrentQueue<TraceRecord>();
-            var signals = new TaskCompletionSource<SerialSignalState>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var writeStarted = new TaskCompletionSource<TraceRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
-            void Observe(TraceRecord record)
-            {
-                observations.Enqueue(record);
-                if (record.Observation is SignalStateTrace signal)
-                    signals.TrySetResult(signal.State);
-                if (record.Observation is TransportOperationTrace { Operation: "write", Stage: TransportOperationStage.Starting })
-                    writeStarted.TrySetResult(record);
-            }
-
-            dut.Trace += Observe;
-            dut.Error += Observe;
-            Task<TransmissionResult>? command = null;
-            TraceRecord? start = null;
-            TimeSpan shutdownElapsed = default;
-            try
-            {
-                Assert.True(dut.Connect());
-                var initial = await signals.Task.WaitAsync(OperationTimeout);
-                Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: {hardware.DutPort} initial signals: {initial}; {hardware.PeerPort} RTS commanded low.");
-                Assert.False(initial.Cts, "Invalid test setup: DUT CTS was not observed low.");
-                Assert.Null(initial.Rts);
-
-                Console.Error.WriteLine("*** FLOW DIAGNOSTIC: submitting 256 KiB; waiting for managed write start before requesting disposal.");
-                command = dut.CommandAsync(new byte[256 * 1024]);
-                start = await writeStarted.Task.WaitAsync(OperationTimeout);
-            }
-            finally
-            {
-                // Do not wait for the write to complete, or perform any synchronous driver query.
-                // We may already have missed the write's return because notification delivery is asynchronous.
-                var shutdownRequestedUtc = DateTime.UtcNow;
-                var completedAtRequest = command?.IsCompleted;
-                var sw = Stopwatch.StartNew();
-                var disposalReturned = false;
-                try { dut.Dispose(); disposalReturned = true; }
-                finally
-                {
-                    sw.Stop();
-                    shutdownElapsed = sw.Elapsed;
-                    Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: Dispose requested {shutdownRequestedUtc:O}; elapsed={shutdownElapsed.TotalMilliseconds:F1} ms, returned normally={disposalReturned}; command completed at request={completedAtRequest?.ToString() ?? "not submitted"}.");
-                    if (start is not null)
-                        Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: managed write start to Dispose request: {(shutdownRequestedUtc - start.TimestampUtc).TotalMilliseconds:F3} ms (observation timestamps).");
-                    try { await dut.NotificationDeliveryCompleted.WaitAsync(OperationTimeout); }
-                    finally
-                    {
-                        foreach (var record in observations)
-                            WriteDiagnosticObservation(record);
-                    }
-                }
-            }
-
-            var result = await command!.WaitAsync(OperationTimeout);
-            Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: command outcome={result.Status}; write requested={result.WriteRequested}; failure={result.Failure}");
-            Assert.True(shutdownElapsed < TeardownTimeout, $"Dispose took {shutdownElapsed}.");
-            Assert.False(dut.ConnectionRequested);
-            Assert.True(result.WriteRequested);
-            Assert.NotEqual(TransmissionStatus.Rejected, result.Status);
-
-            // A bounded, explicitly diagnosed quarantine is a valid outcome of this investigation.
-            // If no quarantine occurred, each guarded shutdown stage must have returned or faulted.
-            var quarantined = observations.Any(r => r.Observation is TransportQuarantineTrace);
-            if (!quarantined)
-            {
-                foreach (var name in new[] { "close", "dispose" })
-                    Assert.Contains(observations, r => r.Observation is TransportOperationTrace operation &&
-                        operation.Operation == name && operation.Stage is TransportOperationStage.Returned or TransportOperationStage.Faulted);
-            }
-            Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: quarantine observed={quarantined}; no assertion of OS handle release after quarantine.");
+            Console.Error.WriteLine("*** FLOW DIAGNOSTIC: submitting 256 KiB; waiting for managed write start before requesting disposal.");
+            command = dut.CommandAsync(new byte[256 * 1024]);
+            start = await writeStarted.Task.WaitAsync(OperationTimeout);
         }
         finally
         {
-            Debug.WriteLine($"[HANG] {DateTime.UtcNow:O} before peer Dispose; thread={Environment.CurrentManagedThreadId}, background={Thread.CurrentThread.IsBackground}");
-            peer.Dispose();
-            Debug.WriteLine($"[HANG] {DateTime.UtcNow:O} after peer Dispose; thread={Environment.CurrentManagedThreadId}");
+            // Do not wait for the write to complete, or perform any synchronous driver query.
+            // We may already have missed the write's return because notification delivery is asynchronous.
+            var shutdownRequestedUtc = DateTime.UtcNow;
+            var completedAtRequest = command?.IsCompleted;
+            var sw = Stopwatch.StartNew();
+            var disposalReturned = false;
+            try { dut.Dispose(); disposalReturned = true; }
+            finally
+            {
+                sw.Stop();
+                shutdownElapsed = sw.Elapsed;
+                Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: Dispose requested {shutdownRequestedUtc:O}; elapsed={shutdownElapsed.TotalMilliseconds:F1} ms, returned normally={disposalReturned}; command completed at request={completedAtRequest?.ToString() ?? "not submitted"}.");
+                if (start is not null)
+                    Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: managed write start to Dispose request: {(shutdownRequestedUtc - start.TimestampUtc).TotalMilliseconds:F3} ms (observation timestamps).");
+                try { await dut.NotificationDeliveryCompleted.WaitAsync(OperationTimeout); }
+                finally
+                {
+                    foreach (var record in observations)
+                        WriteDiagnosticObservation(record);
+                }
+            }
         }
-        Debug.WriteLine($"[HANG] {DateTime.UtcNow:O} test method returning; thread={Environment.CurrentManagedThreadId}");
+
+        var result = await command!.WaitAsync(OperationTimeout);
+        Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: command outcome={result.Status}; write requested={result.WriteRequested}; failure={result.Failure}");
+        Assert.True(shutdownElapsed < TeardownTimeout, $"Dispose took {shutdownElapsed}.");
+        Assert.False(dut.ConnectionRequested);
+        Assert.True(result.WriteRequested);
+        Assert.NotEqual(TransmissionStatus.Rejected, result.Status);
+
+        // A bounded, explicitly diagnosed quarantine is a valid outcome of this investigation.
+        // If no quarantine occurred, each guarded shutdown stage must have returned or faulted.
+        var quarantined = observations.Any(r => r.Observation is TransportQuarantineTrace);
+        if (!quarantined)
+        {
+            foreach (var name in new[] { "close", "dispose" })
+                Assert.Contains(observations, r => r.Observation is TransportOperationTrace operation &&
+                    operation.Operation == name && operation.Stage is TransportOperationStage.Returned or TransportOperationStage.Faulted);
+        }
+        Console.Error.WriteLine($"*** FLOW DIAGNOSTIC: quarantine observed={quarantined}; no assertion of OS handle release after quarantine.");
     }
 
     private static void WriteDiagnosticObservation(TraceRecord record)
