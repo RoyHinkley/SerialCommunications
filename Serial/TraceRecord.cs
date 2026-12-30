@@ -78,12 +78,42 @@ public sealed record ReceivedFrameTrace(ReceivedData Data, bool Suppressed) : Tr
 /// <summary>A snapshot of observed modem/control signal state.</summary>
 public sealed record SignalStateTrace(SerialSignalState State) : TraceObservation(TraceCategory.Signals);
 
-/// <summary>The effective protocol settings adopted by the channel.</summary>
-public sealed record ProtocolSettingsTrace(SerialProtocolSettings Settings) : TraceObservation(TraceCategory.Configuration);
+/// <summary>Protocol settings selected while disconnected, accepted for decoder-ordered adoption, or applied.</summary>
+public enum ProtocolSettingsStage { Selected, Accepted, Applied }
+
+/// <summary>The settings and their observed stage; acceptance does not establish adoption.</summary>
+public sealed record ProtocolSettingsTrace(SerialProtocolSettings Settings, ProtocolSettingsStage Stage = ProtocolSettingsStage.Applied) : TraceObservation(TraceCategory.Configuration);
 
 /// <summary>Observed milestones in an automatic recovery period.</summary>
-public enum TraceRecoveryStage { Attempt, Recovered, Exhausted, Failed, RepeatedFailuresSuppressed }
+public enum TraceRecoveryStage { Attempt, Recovered, Exhausted, Failed }
 
 /// <summary>Recovery attempt count and elapsed time at an observed milestone.</summary>
 public sealed record RecoveryTrace(TraceRecoveryStage Stage, int Attempts, TimeSpan Elapsed, Exception? Failure = null)
     : TraceObservation(TraceCategory.Recovery);
+
+/// <summary>Progress of an admitted transport operation or bounded shutdown wait.</summary>
+public enum TransportOperationStage { Starting, Returned, Faulted }
+
+/// <summary>Detailed progress at the managed transport boundary; Starting does not prove that a native call began.</summary>
+/// <remarks>Faulted retains the returned exception for structured consumers; the owning channel reports its error separately.
+/// Routine successful polling is deliberately not traced.
+/// Deadline is the guard budget, not the serial driver's own read/write timeout. No completion is promised after quarantine.</remarks>
+public sealed record TransportOperationTrace(string Operation, TransportOperationStage Stage, TimeSpan Deadline, TimeSpan Elapsed, Exception? Failure = null)
+    : TraceObservation(TraceCategory.Transport);
+
+/// <summary>Irrevocable quarantine of a session. Driver/OS handle release remains unconfirmed.</summary>
+/// <remarks>Operation and Deadline identify an observed transport guard timeout when available.
+/// They do not identify the cause of the stall or establish that a particular driver is defective.</remarks>
+public sealed record TransportQuarantineTrace(string Reason, string? Operation = null, TimeSpan? Deadline = null)
+    : TraceObservation(TraceCategory.Transport);
+
+/// <summary>Serial port settings supplied to the transport for an acquisition, not read back from the driver.</summary>
+public sealed record PortSettingsTrace(SerialPortSettings Settings) : TraceObservation(TraceCategory.Configuration);
+
+/// <summary>Serial error indications reported by the operating system, with values matching System.IO.Ports.SerialError.</summary>
+/// <remarks>OS and driver support varies; notifications may be omitted, combined or delayed.</remarks>
+[Flags]
+public enum SerialLineError { ReceiveOverflow = 1, Overrun = 2, ReceiveParity = 4, Frame = 8, TransmitFull = 256 }
+
+/// <summary>An OS-reported serial error notification, not proof of a lost physical connection or a particular corrupt frame.</summary>
+public sealed record SerialLineErrorTrace(SerialLineError Errors) : TraceObservation(TraceCategory.Transport);

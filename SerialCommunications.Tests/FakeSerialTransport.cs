@@ -39,6 +39,7 @@ internal sealed class FakeSerialTransport : ISerialTransport
     private readonly ManualResetEventSlim closed = new(false);
     private SerialDataReceivedEventHandler? dataReceived;
     private SerialPinChangedEventHandler? pinChanged;
+    private Action<SerialLineError>? errorReceived;
 
     public SerialPortSettings? Settings { get; set; }
     public Action<string>? BeforeAcquisitionStage { get; set; }
@@ -108,6 +109,14 @@ internal sealed class FakeSerialTransport : ISerialTransport
         add { BeforeAcquisitionStage?.Invoke("subscribe_pin"); pinChanged += value; PinChangedSubscriptions++; }
         remove { pinChanged -= value; PinChangedSubscriptions--; }
     }
+
+    public event Action<SerialLineError>? ErrorReceived
+    {
+        add { BeforeAcquisitionStage?.Invoke("subscribe_error"); errorReceived += value; }
+        remove { errorReceived -= value; }
+    }
+
+    public void RaiseErrorReceived(SerialLineError error) => errorReceived?.Invoke(error);
 
     public void EnqueueReceived(params byte[] bytes)
     {

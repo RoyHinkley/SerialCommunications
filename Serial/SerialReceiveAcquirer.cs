@@ -33,17 +33,17 @@ internal sealed class SerialReceiveAcquirer
         var total = 0;
         while (!Stopping())
         {
-            var status = session.GetBytesToRead(out var available);
+            var status = session.GetBytesToRead(out var available, out var failure);
             if (Stopping() || status == TransportSession.OperationResult.Rejected) break;
             if (status != TransportSession.OperationResult.Succeeded)
-                throw new IOException($"Receive availability query {status}: {session.LastFailure?.Message}");
+                throw new IOException($"Receive availability query {status}.", failure);
             if (available <= 0) break;
 
             var requested = Math.Min(available, buffer.Length);
-            status = session.ReadBytes(buffer, 0, requested, out var bytesRead);
+            status = session.ReadBytes(buffer, 0, requested, out var bytesRead, out failure);
             if (Stopping() || status == TransportSession.OperationResult.Rejected) break;
             if (status != TransportSession.OperationResult.Succeeded)
-                throw new IOException($"Receive operation {status}: {session.LastFailure?.Message}");
+                throw new IOException($"Receive operation {status}.", failure);
             if (bytesRead <= 0) break;
 
             total += bytesRead;

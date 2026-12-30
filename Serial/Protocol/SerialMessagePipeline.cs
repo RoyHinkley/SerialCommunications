@@ -39,7 +39,8 @@ internal sealed class SerialMessagePipeline : IDisposable
         Action<ReadOnlyMemory<byte>>? bytesAcquired = null,
         Action<DecodedMessage>? messageDecoded = null,
         int acquisitionBufferSize = 4096,
-        Action<Thread>? beforeWorkerStart = null)
+        Action<Thread>? beforeWorkerStart = null,
+        Action<ReadOnlyMemory<byte>>? rawBytesAcquired = null)
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(decoder);
@@ -50,7 +51,11 @@ internal sealed class SerialMessagePipeline : IDisposable
         try
         {
             acquirer = new SerialReceiveAcquirer(session,
-                bytes => dispatch.ConsumeAcquired(bytes, bytesAcquired), acquisitionBufferSize);
+                bytes =>
+                {
+                    rawBytesAcquired?.Invoke(bytes);
+                    dispatch.ConsumeAcquired(bytes, bytesAcquired);
+                }, acquisitionBufferSize);
             Func<bool> stopRequested = () => Volatile.Read(ref disposed) != 0;
             receivePump = new ReceivePump(
                 () => acquirer.DrainAvailable(stopRequested),

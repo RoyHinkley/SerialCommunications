@@ -17,6 +17,7 @@ internal interface ISerialTransport : IDisposable
 {
     event SerialDataReceivedEventHandler? DataReceived;
     event SerialPinChangedEventHandler? PinChanged;
+    event Action<SerialLineError>? ErrorReceived;
 
     /// <summary>True while the configured endpoint is currently enumerated by the operating system.</summary>
     bool IsAvailable { get; }
@@ -83,13 +84,16 @@ internal sealed class SerialPortTransport : ISerialTransport
 
         port.DataReceived += OnDataReceived;
         port.PinChanged += OnPinChanged;
+        port.ErrorReceived += OnErrorReceived;
     }
 
     public event SerialDataReceivedEventHandler? DataReceived;
     public event SerialPinChangedEventHandler? PinChanged;
+    public event Action<SerialLineError>? ErrorReceived;
 
     private void OnDataReceived(object sender, SerialDataReceivedEventArgs e) => DataReceived?.Invoke(this, e);
     private void OnPinChanged(object sender, SerialPinChangedEventArgs e) => PinChanged?.Invoke(this, e);
+    private void OnErrorReceived(object sender, SerialErrorReceivedEventArgs e) => ErrorReceived?.Invoke((SerialLineError)e.EventType);
 
     public bool IsAvailable => SerialPort.GetPortNames().Contains(portName, StringComparer.OrdinalIgnoreCase);
     public bool IsOpen => port.IsOpen;
@@ -110,6 +114,7 @@ internal sealed class SerialPortTransport : ISerialTransport
     {
         port.DataReceived -= OnDataReceived;
         port.PinChanged -= OnPinChanged;
+        port.ErrorReceived -= OnErrorReceived;
         port.Dispose();
     }
 }

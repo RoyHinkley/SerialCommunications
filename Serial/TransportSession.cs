@@ -52,14 +52,20 @@ internal sealed class TransportSession
     private bool retirementFinished;
     private bool dataSubscribed;
     private bool pinSubscribed;
+    private bool errorSubscribed;
+    private Action<TraceObservation, TraceFlags, bool>? reportDiagnostic;
+    private Func<bool>? traceEnabled;
 
     public event Action<TransportSession, string>? Quarantined;
     public event SerialDataReceivedEventHandler? DataReceived;
     public event SerialPinChangedEventHandler? PinChanged;
 
     public TransportSession(ISerialTransportFactory factory, SerialPortSettings settings,
-        AcquisitionTimeouts? acquisitionTimeouts = null, MediationTimeouts? mediationTimeouts = null)
+        AcquisitionTimeouts? acquisitionTimeouts = null, MediationTimeouts? mediationTimeouts = null,
+        Action<TraceObservation, TraceFlags, bool>? reportDiagnostic = null, Func<bool>? traceEnabled = null)
     {
+        this.reportDiagnostic = reportDiagnostic;
+        this.traceEnabled = traceEnabled;
         this.factory = factory ?? throw new ArgumentNullException(nameof(factory));
         this.settings = settings ?? throw new ArgumentNullException(nameof(settings));
         this.acquisitionTimeouts = acquisitionTimeouts ?? AcquisitionTimeouts.Default;
@@ -71,6 +77,7 @@ internal sealed class TransportSession
     }
 
     public string EndpointName => settings.PortName;
+    public TransportQuarantineTrace? QuarantineObservation { get; private set; }
     public Phase CurrentPhase => (Phase)Volatile.Read(ref phase);
     public bool IsQuarantined => Volatile.Read(ref quarantined) != 0;
     /// <summary>Remains valid after retirement and signaled after quarantine. Waiters must not dispose the session's shared handle.</summary>
@@ -92,6 +99,8 @@ internal sealed class TransportSession
             StopAdmissionLocked();
             DataReceived = null;
             PinChanged = null;
+            reportDiagnostic = null;
+            traceEnabled = null;
             retirementFinished = true;
         }
     }
@@ -175,7 +184,7 @@ internal sealed class TransportSession
                 {
                     var status = owner.MediationStatus;
                     if (status != OperationResult.Succeeded) return status;
-                    return owner.MediationTimeout(name, "waiting for execution slot");
+                    return owner.MediationTimeout(name, "waiting for execution slot", owner.mediationTimeouts.Admission);
                 }
                 if (admission != 2) return owner.MediationStatus;
                 ownsSlot = true;
@@ -189,7 +198,8 @@ internal sealed class TransportSession
                     if (current is null) return OperationResult.Rejected;
                     failure = null;
                     completed.Reset();
-                    pending = () => result = operation(current);
+                    pending = () => result = owner.ObserveOperation(name, timeout, () => operation(current),
+                        reportSuccess: name is "read" or "write" or "set RTS" or "set DTR");
                     owner.Admit();
                     requested.Set();
                 }
@@ -198,7 +208,7 @@ internal sealed class TransportSession
                 // return within its own deadline. Quarantine releases the caller immediately.
                 var wait = WaitHandle.WaitAny(completionWaits, timeout);
                 if (wait == WaitHandle.WaitTimeout)
-                    return owner.MediationTimeout(name, "executing operation");
+                    return owner.MediationTimeout(name, "executing operation", timeout);
                 if (wait == 0) return OperationResult.Quarantined;
 
                 lock (owner.gate)
@@ -277,11 +287,43 @@ internal sealed class TransportSession
         }
     }
 
-    private OperationResult MediationTimeout(string name, string stage)
+    private OperationResult MediationTimeout(string name, string stage, TimeSpan deadline)
     {
         var reason = $"transport {name} timed out {stage}; OS handle release is unconfirmed.";
-        Quarantine(reason, new TimeoutException(reason));
+        Quarantine(reason, new TimeoutException(reason), name, deadline);
         return OperationResult.TimedOut;
+    }
+
+    // Only this trusted internal reporter is invoked here; it queues public delivery asynchronously.
+    // Serialize admission of records with quarantine so a late native return cannot publish a result.
+    private void ReportDiagnostic(TraceObservation observation, TraceFlags flags = TraceFlags.Detail, bool error = false)
+    {
+        lock (gate)
+        {
+            if (!IsQuarantined)
+                try { reportDiagnostic?.Invoke(observation, flags, error); }
+                catch { /* Diagnostic bookkeeping must not change transport outcomes. */ }
+        }
+    }
+
+    private T ObserveOperation<T>(string name, TimeSpan deadline, Func<T> operation, bool reportSuccess = true)
+    {
+        if (Volatile.Read(ref reportDiagnostic) is null || Volatile.Read(ref traceEnabled)?.Invoke() == false) return operation();
+        var start = Stopwatch.GetTimestamp();
+        if (reportSuccess)
+            ReportDiagnostic(new TransportOperationTrace(name, TransportOperationStage.Starting, deadline, TimeSpan.Zero));
+        try
+        {
+            var value = operation();
+            if (reportSuccess)
+                ReportDiagnostic(new TransportOperationTrace(name, TransportOperationStage.Returned, deadline, Stopwatch.GetElapsedTime(start)));
+            return value;
+        }
+        catch (Exception e)
+        {
+            ReportDiagnostic(new TransportOperationTrace(name, TransportOperationStage.Faulted, deadline, Stopwatch.GetElapsedTime(start), e));
+            throw;
+        }
     }
 
     private OperationResult Query<T>(Lane kind, string name, TimeSpan timeout, Func<ISerialTransport, T> query, out T value) =>
@@ -316,33 +358,48 @@ internal sealed class TransportSession
     }
 
     private OperationResult Control<T>(string name, Func<ISerialTransport, T> query, out T value) =>
-        Query(Lane.Control, name, mediationTimeouts.Query, query, out value);
+        Control(name, query, out value, out _);
 
-    public OperationResult GetAvailability(out bool value) => Control("availability", p => p.IsAvailable, out value);
-    public OperationResult GetOpen(out bool value) => Control("open state", p => p.IsOpen, out value);
-    public OperationResult GetBytesToRead(out int value) =>
-        Query(Lane.Receive, "bytes available", mediationTimeouts.Query, p => p.BytesToRead, out value);
-    public OperationResult GetRts(out bool value) => Control("RTS state", p => p.RtsEnable, out value);
+    private OperationResult Control<T>(string name, Func<ISerialTransport, T> query, out T value, out Exception? failure) =>
+        Query(Lane.Control, name, mediationTimeouts.Query, query, out value, out failure);
+
+    public OperationResult GetAvailability(out bool value) => GetAvailability(out value, out _);
+    public OperationResult GetAvailability(out bool value, out Exception? failure) => Control("availability", p => p.IsAvailable, out value, out failure);
+    public OperationResult GetOpen(out bool value) => GetOpen(out value, out _);
+    public OperationResult GetOpen(out bool value, out Exception? failure) => Control("open state", p => p.IsOpen, out value, out failure);
+    public OperationResult GetBytesToRead(out int value) => GetBytesToRead(out value, out _);
+    public OperationResult GetBytesToRead(out int value, out Exception? failure) =>
+        Query(Lane.Receive, "bytes available", mediationTimeouts.Query, p => p.BytesToRead, out value, out failure);
+    public OperationResult GetRts(out bool value) => GetRts(out value, out _);
+    public OperationResult GetRts(out bool value, out Exception? failure) => Control("RTS state", p => p.RtsEnable, out value, out failure);
     public OperationResult SetRts(bool value) => Control("set RTS", p => p.RtsEnable = value, out _);
-    public OperationResult GetDtr(out bool value) => Control("DTR state", p => p.DtrEnable, out value);
+    public OperationResult GetDtr(out bool value) => GetDtr(out value, out _);
+    public OperationResult GetDtr(out bool value, out Exception? failure) => Control("DTR state", p => p.DtrEnable, out value, out failure);
     public OperationResult SetDtr(bool value) => Control("set DTR", p => p.DtrEnable = value, out _);
-    public OperationResult GetCts(out bool value) => Control("CTS state", p => p.CtsHolding, out value);
-    public OperationResult GetDsr(out bool value) => Control("DSR state", p => p.DsrHolding, out value);
-    public OperationResult GetDcd(out bool value) => Control("DCD state", p => p.CDHolding, out value);
+    public OperationResult GetCts(out bool value) => GetCts(out value, out _);
+    public OperationResult GetCts(out bool value, out Exception? failure) => Control("CTS state", p => p.CtsHolding, out value, out failure);
+    public OperationResult GetDsr(out bool value) => GetDsr(out value, out _);
+    public OperationResult GetDsr(out bool value, out Exception? failure) => Control("DSR state", p => p.DsrHolding, out value, out failure);
+    public OperationResult GetDcd(out bool value) => GetDcd(out value, out _);
+    public OperationResult GetDcd(out bool value, out Exception? failure) => Control("DCD state", p => p.CDHolding, out value, out failure);
 
-    public OperationResult ReadBytes(byte[] buffer, int offset, int count, out int bytesRead)
+    public OperationResult ReadBytes(byte[] buffer, int offset, int count, out int bytesRead) =>
+        ReadBytes(buffer, offset, count, out bytesRead, out _);
+
+    public OperationResult ReadBytes(byte[] buffer, int offset, int count, out int bytesRead, out Exception? operationFailure)
     {
         bytesRead = 0;
+        operationFailure = null;
         var status = MediationStatus;
         if (status != OperationResult.Succeeded) return status;
         // A timed-out native call may still touch its buffer. Never give it the caller's array.
         var destination = buffer.AsSpan(offset, count);
         var scratch = new byte[count];
-        status = Query(Lane.Receive, "read", mediationTimeouts.Read, p => p.Read(scratch, 0, count), out var received);
+        status = Query(Lane.Receive, "read", mediationTimeouts.Read, p => p.Read(scratch, 0, count), out var received, out operationFailure);
         if (status != OperationResult.Succeeded) return status;
         if (received < 0 || received > count)
         {
-            LastFailure = new IOException($"Transport reported an invalid read count: {received}.");
+            LastFailure = operationFailure = new IOException($"Transport reported an invalid read count: {received}.");
             return OperationResult.Failed;
         }
         scratch.AsSpan(0, received).CopyTo(destination);
@@ -383,15 +440,27 @@ internal sealed class TransportSession
         }
     }
 
+    // The OS callback reports evidence only. Do not query the driver, enter the lifecycle
+    // lock, or treat a framing/parity notification as a loss of transport availability.
+    private void ForwardErrorReceived(SerialLineError error)
+    {
+        if (MediationStatus == OperationResult.Succeeded || AcquisitionStatus == OperationResult.Succeeded)
+            try { Volatile.Read(ref reportDiagnostic)?.Invoke(new SerialLineErrorTrace(error), TraceFlags.None, true); }
+            catch { /* Do not propagate a diagnostic fault onto a driver callback thread. */ }
+    }
+
     public void Quarantine(string reason) => Quarantine(reason, null);
 
-    private void Quarantine(string reason, Exception? failure)
+    private void Quarantine(string reason, Exception? failure, string? operation = null, TimeSpan? deadline = null)
     {
         Action<TransportSession, string>? handlers;
         lock (gate)
         {
             if (IsQuarantined) return;
             if (failure is not null) LastFailure = failure;
+            QuarantineObservation = new TransportQuarantineTrace(reason, operation, deadline);
+            reportDiagnostic = null;
+            traceEnabled = null;
             Volatile.Write(ref quarantined, 1);
             transport = null;
             DataReceived = null;
@@ -441,7 +510,7 @@ internal sealed class TransportSession
                 if (IsQuarantined || !mayAdmit()) return;
                 Admit();
             }
-            try { operation(); }
+            try { ObserveOperation(name, timeout, () => { operation(); return true; }); }
             finally { Complete(); }
         }, timeout, $"serial_transport_{name}", quarantineSignal);
     }
@@ -455,7 +524,7 @@ internal sealed class TransportSession
         if (result.Status == ExternalCallGuard.Outcome.TimedOut)
         {
             var reason = $"transport acquisition timed out during {name}; OS handle release is unconfirmed.";
-            Quarantine(reason, new TimeoutException(reason));
+            Quarantine(reason, new TimeoutException(reason), name, timeout);
             return OperationResult.TimedOut;
         }
         if (IsQuarantined || result.Status == ExternalCallGuard.Outcome.Quarantined)
@@ -481,6 +550,7 @@ internal sealed class TransportSession
         }
         try
         {
+            ReportDiagnostic(new PortSettingsTrace(settings));
             ISerialTransport? created = null;
             var result = AcquireStep("create", acquisitionTimeouts.Create, () =>
             {
@@ -506,6 +576,13 @@ internal sealed class TransportSession
             {
                 candidate.PinChanged += ForwardPinChanged;
                 pinSubscribed = true;
+            });
+            if (result != OperationResult.Succeeded) return result;
+
+            result = AcquireStep("subscribe_error", acquisitionTimeouts.Subscribe, () =>
+            {
+                candidate.ErrorReceived += ForwardErrorReceived;
+                errorSubscribed = true;
             });
             if (result != OperationResult.Succeeded) return result;
 
@@ -557,16 +634,20 @@ internal sealed class TransportSession
             return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
         }
 
-        OperationResult Timeout(string operation)
+        OperationResult Timeout(string operation, TimeSpan budget)
         {
             var reason = $"transport shutdown timed out during {operation}; OS handle release is unconfirmed.";
-            Quarantine(reason, new TimeoutException(reason));
+            Quarantine(reason, new TimeoutException(reason), operation, budget);
             return OperationResult.TimedOut;
         }
 
-        var wait = WaitHandle.WaitAny([quarantineSignal, drained], Remaining());
-        if (wait == WaitHandle.WaitTimeout) return Timeout("outstanding operations");
+        var drainBudget = Remaining();
+        var drainStart = Stopwatch.GetTimestamp();
+        ReportDiagnostic(new TransportOperationTrace("outstanding operations", TransportOperationStage.Starting, drainBudget, TimeSpan.Zero));
+        var wait = WaitHandle.WaitAny([quarantineSignal, drained], drainBudget);
+        if (wait == WaitHandle.WaitTimeout) return Timeout("outstanding operations", drainBudget);
         if (wait == 0 || IsQuarantined) return OperationResult.Quarantined;
+        ReportDiagnostic(new TransportOperationTrace("outstanding operations", TransportOperationStage.Returned, drainBudget, Stopwatch.GetElapsedTime(drainStart)));
 
         ISerialTransport? retiring;
         lock (gate)
@@ -584,9 +665,9 @@ internal sealed class TransportSession
         {
             if (IsQuarantined) return OperationResult.Quarantined;
             var remaining = Remaining();
-            if (remaining <= TimeSpan.Zero) return Timeout(name);
+            if (remaining <= TimeSpan.Zero) return Timeout(name, remaining);
             var result = GuardCall(operation, remaining, name, () => CurrentPhase == Phase.Shutdown);
-            if (result.Status == ExternalCallGuard.Outcome.TimedOut) return Timeout(name);
+            if (result.Status == ExternalCallGuard.Outcome.TimedOut) return Timeout(name, remaining);
             if (IsQuarantined || result.Status == ExternalCallGuard.Outcome.Quarantined)
                 return OperationResult.Quarantined;
             if (result.Status == ExternalCallGuard.Outcome.Faulted)
@@ -618,6 +699,11 @@ internal sealed class TransportSession
         if (pinSubscribed)
         {
             step = Step("unsubscribe_pin", () => retiring.PinChanged -= ForwardPinChanged);
+            if (MustStop(step)) return step;
+        }
+        if (errorSubscribed)
+        {
+            step = Step("unsubscribe_error", () => retiring.ErrorReceived -= ForwardErrorReceived);
             if (MustStop(step)) return step;
         }
         step = Step("close", retiring.Close);

@@ -179,13 +179,19 @@ public sealed class TransportSessionTests
         var transport = new FakeSerialTransport();
         using var gate = new ManualResetEventSlim(false);
         transport.CloseGate = gate;
-        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"));
+        var observations = new System.Collections.Concurrent.ConcurrentQueue<TraceObservation>();
+        var session = new TransportSession(new SingleTransportFactory(transport), new SerialPortSettings("TEST"),
+            reportDiagnostic: (observation, _, _) => observations.Enqueue(observation));
         Assert.Equal(TransportSession.OperationResult.Succeeded, session.Acquire());
         try
         {
             Assert.Equal(TransportSession.OperationResult.TimedOut, session.Shutdown(TimeSpan.FromSeconds(1), _ => { }));
             Assert.True(transport.CloseEntered.IsSet);
             Assert.True(session.IsQuarantined);
+            var quarantine = Assert.IsType<TransportQuarantineTrace>(session.QuarantineObservation);
+            Assert.Equal("close", quarantine.Operation);
+            Assert.True(quarantine.Deadline > TimeSpan.Zero);
+            Assert.Contains(observations, x => x is TransportOperationTrace { Operation: "close", Stage: TransportOperationStage.Starting });
             Assert.Equal(0, transport.DisposeCalls);
             session.FinishRetirement();
             Assert.False(session.RetirementComplete);
@@ -195,6 +201,8 @@ public sealed class TransportSessionTests
         Assert.True(SpinWait.SpinUntil(() => session.RetirementComplete, TimeSpan.FromSeconds(2)));
         Assert.False(SpinWait.SpinUntil(() => transport.DisposeCalls != 0, TimeSpan.FromMilliseconds(100)));
         Assert.Equal(TransportSession.OperationResult.Quarantined, session.Shutdown(TimeSpan.FromSeconds(2), _ => { }));
+        Assert.DoesNotContain(observations, x => x is TransportOperationTrace { Operation: "close", Stage: TransportOperationStage.Returned or TransportOperationStage.Faulted });
+        Assert.DoesNotContain(observations, x => x is TransportOperationTrace { Operation: "dispose" });
     }
 
     [Fact]
@@ -225,6 +233,7 @@ public sealed class TransportSessionTests
     [InlineData("create")]
     [InlineData("subscribe_data")]
     [InlineData("subscribe_pin")]
+    [InlineData("subscribe_error")]
     [InlineData("open")]
     [InlineData("discard_out")]
     [InlineData("discard_in")]
@@ -245,7 +254,7 @@ public sealed class TransportSessionTests
         var deadline = TimeSpan.FromSeconds(1);
         var session = new TransportSession(new StageFactory(transport, BeforeStage), new SerialPortSettings("TEST"),
             new TransportSession.AcquisitionTimeouts(deadline, deadline, deadline, deadline));
-        string[] stages = ["create", "subscribe_data", "subscribe_pin", "open", "discard_out", "discard_in"];
+        string[] stages = ["create", "subscribe_data", "subscribe_pin", "subscribe_error", "open", "discard_out", "discard_in"];
         var expected = stages.Take(Array.IndexOf(stages, blockedStage) + 1).ToArray();
         var acquire = Task.Run(session.Acquire);
         try

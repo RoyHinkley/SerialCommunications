@@ -21,8 +21,16 @@ internal static class TraceRecordFormatter
         AcquiredBytesTrace acquisition => $"Acquired: {BinaryDataFormatter.ToHexBytes(acquisition.Bytes.Span)}",
         ReceivedFrameTrace receive => FormatReceived(receive),
         SignalStateTrace signals => $"signals: {signals.State}",
-        ProtocolSettingsTrace protocol => FormatProtocol(protocol.Settings),
+        ProtocolSettingsTrace protocol => FormatProtocol(protocol),
         RecoveryTrace recovery => FormatRecovery(recovery),
+        TransportOperationTrace operation => $"transport {operation.Operation}: {operation.Stage} " +
+            (operation.Stage == TransportOperationStage.Starting ? $"(deadline {operation.Deadline.TotalMilliseconds:0} ms)" :
+                $"({operation.Elapsed.TotalMilliseconds:0.###} ms)"),
+        TransportQuarantineTrace quarantine => $"transport session quarantined: {quarantine.Reason}" +
+            (quarantine.Deadline is { } deadline ? $" (guard budget {deadline.TotalMilliseconds:0} ms)." : "") +
+            " The session cannot be reused. If the endpoint remains unavailable, check the adapter and driver; reconnect the adapter when safe or restart the application/system if necessary.",
+        PortSettingsTrace port => FormatPort(port.Settings),
+        SerialLineErrorTrace line => $"OS reported serial error: {line.Errors}",
         _ => throw new ArgumentOutOfRangeException(nameof(observation))
     };
 
@@ -54,9 +62,16 @@ internal static class TraceRecordFormatter
         return receive.Suppressed ? text + "; delivery suppressed." : text;
     }
 
-    private static string FormatProtocol(SerialProtocolSettings settings)
+    private static string FormatPort(SerialPortSettings settings) =>
+        $"acquiring with {settings.BaudRate} baud, {settings.DataBits} data bits, {settings.Parity} parity, " +
+        $"{settings.StopBits} stop bits, handshake={settings.Handshake}, DTR={settings.DtrEnable}, " +
+        (settings.Handshake is SerialHandshake.RequestToSend or SerialHandshake.RequestToSendXOnXOff
+            ? "RTS owned by handshake" : $"RTS={settings.RtsEnable}");
+
+    private static string FormatProtocol(ProtocolSettingsTrace protocol)
     {
-        var text = $"applied protocol settings: layout={settings.Layout}, S={BinaryDataFormatter.ToHexBytes(settings.Start)}, " +
+        var settings = protocol.Settings;
+        var text = $"{protocol.Stage} protocol settings: layout={settings.Layout}, S={BinaryDataFormatter.ToHexBytes(settings.Start)}, " +
             $"E={BinaryDataFormatter.ToHexBytes(settings.End)}, check={settings.CheckKind}, suppress invalid={settings.SuppressInvalidMessages}";
         return settings.CheckKind != MessageCheckKind.Crc16 ? text :
             text + $", polynomial={settings.Polynomial:X4}, initial={settings.InitialValue:X4}, residue={settings.ExpectedResidue:X4}, " +
@@ -69,7 +84,6 @@ internal static class TraceRecordFormatter
         TraceRecoveryStage.Recovered => $"connection recovered after {recovery.Attempts} attempt{(recovery.Attempts == 1 ? "" : "s")} and {recovery.Elapsed.TotalSeconds:0.0} s.",
         TraceRecoveryStage.Exhausted => $"automatic recovery stopped after {recovery.Attempts} attempt{(recovery.Attempts == 1 ? "" : "s")} and {recovery.Elapsed.TotalSeconds:0.0} s; connection remains requested and unavailable.",
         TraceRecoveryStage.Failed => $"recovery attempt {recovery.Attempts} failed: {recovery.Failure?.GetType().FullName}: {recovery.Failure?.Message}",
-        TraceRecoveryStage.RepeatedFailuresSuppressed => "continuing recovery attempts despite 4 identical failures; further identical failures will be suppressed until the result changes.",
         _ => throw new ArgumentOutOfRangeException(nameof(recovery))
     };
 }
