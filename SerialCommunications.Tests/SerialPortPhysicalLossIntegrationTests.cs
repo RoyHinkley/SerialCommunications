@@ -69,25 +69,41 @@ public sealed class SerialPortPhysicalLossIntegrationTests
         using var dut = CreateSlowDut(hardware.DutPort);
         Assert.True(dut.Connect());
 
-        var payload = Sequence(0x31, 240);
-        Assert.True(dut.Command(payload));
+        // A 240-byte command allowed only about two seconds for the operator to act.
+        // At 10 ms per byte, this longer command gives approximately twenty seconds.
+        var payload = Sequence(0x31, 2048);
+        var original = dut.CommandAsync(payload);
         var prefix = ReadExactly(peer, 8);
         Assert.Equal(payload[..prefix.Length], prefix);
         Assert.True(dut.HaveWork);
 
-        Prompt($"UNPLUG DUT adapter {hardware.DutPort} now while transmit traffic is active.");
+        var removal = Stopwatch.StartNew();
+        Prompt($"UNPLUG DUT adapter {hardware.DutPort} now while transmit traffic is active (approximately 20 seconds available).");
         await WaitForPortPresence(hardware.DutPort, present: false);
+        var absentUtc = DateTime.UtcNow;
+        Console.Error.WriteLine($"*** SERIAL LOSS: OS first reported port absent at {absentUtc:O}, {removal.Elapsed.TotalMilliseconds:F1} ms after prompt; channel={dut.ConnectionState}, command completed={original.IsCompleted}, work={dut.HaveWork}.");
         await WaitForState(dut, SerialConnectionState.Unavailable, RecoveryTimeout);
+        Console.Error.WriteLine($"*** SERIAL LOSS: Unavailable observed at {DateTime.UtcNow:O}, {removal.Elapsed.TotalMilliseconds:F1} ms after prompt; intent={dut.ConnectionRequested}.");
         Assert.True(dut.ConnectionRequested);
+
+        var result = await original.WaitAsync(OperationTimeout);
+        var bytesBeforeRecovery = prefix.Length + DrainPeer(peer);
+        Console.Error.WriteLine($"*** SERIAL LOSS: original command={result.Status}, write requested={result.WriteRequested}, peer observed {bytesBeforeRecovery}/{payload.Length} bytes before replug; failure={result.Failure}.");
 
         Prompt($"REPLUG DUT adapter {hardware.DutPort} now.");
         await WaitForPortPresence(hardware.DutPort, present: true);
         await WaitForState(dut, SerialConnectionState.Connected, RecoveryTimeout);
-        DrainPeer(peer);
+        var laterBytes = DrainPeer(peer);
+        Console.Error.WriteLine($"*** SERIAL LOSS: Connected again at {DateTime.UtcNow:O}, additional old bytes drained before new command={laterBytes}.");
 
         var recovered = Sequence(0xC1, 24);
         Assert.True(dut.Command(recovered));
         Assert.Equal(recovered, ReadExactly(peer, recovered.Length));
+
+        Assert.True(result.WriteRequested);
+        Assert.NotEqual(TransmissionStatus.Rejected, result.Status);
+        if (result.Status == TransmissionStatus.Written || bytesBeforeRecovery + laterBytes >= payload.Length)
+            Assert.Skip("Recovery succeeded, but interruption of the original transmission was not established; repeat with earlier removal.");
     }
 
     [Fact]
@@ -286,14 +302,16 @@ public sealed class SerialPortPhysicalLossIntegrationTests
         return result;
     }
 
-    private static void DrainPeer(SerialPort port)
+    private static int DrainPeer(SerialPort port)
     {
+        var drained = 0;
         while (port.BytesToRead > 0)
         {
             var count = Math.Min(port.BytesToRead, 256);
             var buffer = new byte[count];
-            _ = port.Read(buffer, 0, buffer.Length);
+            drained += port.Read(buffer, 0, buffer.Length);
         }
+        return drained;
     }
 
     private static byte[] Sequence(byte seed, int count)
