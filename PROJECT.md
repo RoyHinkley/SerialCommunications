@@ -54,6 +54,10 @@ SerialBench's direct SerialChannel integration and live journal are implemented.
 
 Except for these acceptance items, the library is considered feature-complete. New capabilities require demonstrated serial-communications needs.
 
+## Distribution and release preparation
+
+GitHub Releases is the distribution point; no NuGet.org publishing or committed binaries. The .NET workflow builds and tests ordinary pushes/PRs, packages on manual dispatch without publishing, and publishes on a successful version-tag push (vMAJOR.MINOR.PATCH, optional prerelease suffix). Manual packages use 0.0.0-dev.<run number>; local builds default to 0.0.0-dev. Git commit identity belongs in informational version, not a VS build counter. Package contains library and dependency metadata; separate ZIP contains DLL/XML/PDB only, not a standalone runtime distribution. Hardware qualification remains manual. First release not authorized yet. Validate manual packaging and consumption before tagging. SerialBench retains source reference until package distribution is ready; then use pinned package by default and explicit local project-reference override. Application releases should be self-contained per qualified platform.
+
 ## Development rules
 
 - Start each work session by fetching/reading this entire handoff and current `main`; inspect actual implementation and relevant tests. Work directly on `main`, in small coherent commits; re-fetch files immediately before writing. Do not use old conversation summaries as code evidence.
