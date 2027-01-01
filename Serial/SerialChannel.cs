@@ -46,7 +46,15 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Minimum delay in milliseconds between transmitted bytes; -1 writes each frame in one operation.</summary>
     public int MillisecondsBetweenBytes { get; set; } = -1;
 
-    /// <summary>Receive silence interval in milliseconds; values below one are treated as one when a receive session is created.</summary>
+    /// <summary>Receive silence interval in milliseconds; values below one are treated as one.</summary>
+    /// <remarks>
+    /// This interval measures host-side receive acquisition gaps, not physical UART character gaps.
+    /// USB serial bridges, driver buffering, notification latency and OS scheduling can produce
+    /// acquisition gaps much longer than wire gaps. Choose a value conservatively for the actual
+    /// hardware, software and protocol. With silence-delimited framing, it must also be short
+    /// enough to distinguish successive messages. Explicit suffix framing can complete a message
+    /// without waiting for this timeout. The default is not a universal safe value.
+    /// </remarks>
     public int MaximumMillisecondsSilenceInMessage { get; set; } = 5;
 
     /// <summary>Policy used for automatic reacquisition after transport loss.</summary>
