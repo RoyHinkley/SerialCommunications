@@ -132,3 +132,9 @@ This boundary is intentional rather than an omission: those policies vary substa
 SerialCommunications is licensed under the GNU General Public License version 3; see `LICENSE.txt`.
 
 The library was developed within SerialBench and extracted into this independent repository in October 2026. Earlier development history remains in the SerialBench repository, which was named `SerialPortTerminal` before the split.
+
+## Receive silence and USB serial ports
+
+`MaximumMillisecondsSilenceInMessage` measures elapsed silence between host-side receive acquisitions, not between physical UART characters. USB bridge buffering, driver notification latency and OS scheduling can produce acquisition gaps much longer than the wire character interval, even during a continuous transmission. Choose a conservative timeout for the actual hardware, software and protocol rather than deriving it from baud rate alone. For silence-delimited messages, the timeout must also be short enough to distinguish successive messages; explicit suffix framing normally completes a message without waiting for silence.
+
+For example, physical qualification at 115200 baud using USB serial adapters observed a 22 ms acquisition gap within one transmitted frame, causing a 20 ms timeout to split it. A 100 ms timeout is a conservative choice for that bench setup, not a universal guarantee. The default of 5 ms is not suitable for every transport or protocol.
