@@ -7,6 +7,36 @@ public sealed class SerialChannelLiveTimingTests
 {
     private static SerialPortSettings Settings() => new("TEST", 115200);
 
+    [Theory]
+    [InlineData(200, 30)]
+    [InlineData(30, 200)]
+    public async Task Message_and_byte_pacing_are_independent(int messageInterval, int byteInterval)
+    {
+        var factory = new FakeSerialTransportFactory();
+        var transport = factory.Enqueue();
+        var attempts = new System.Collections.Concurrent.ConcurrentQueue<long>();
+        transport.BeforeMediationOperation = operation =>
+        {
+            if (operation == "write") attempts.Enqueue(Stopwatch.GetTimestamp());
+        };
+        using var device = new SerialChannel(Settings(), factory)
+        {
+            MillisecondsBetweenMessages = messageInterval,
+            MillisecondsBetweenBytes = byteInterval
+        };
+        Assert.True(device.Connect());
+        Assert.Equal(TransmissionStatus.Written,
+            (await device.CommandAsync(new byte[] { 0x11, 0x12 }).WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.Equal(TransmissionStatus.Written,
+            (await device.CommandAsync(new byte[] { 0x21, 0x22 }).WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        var times = attempts.ToArray();
+        Assert.Equal(4, times.Length);
+        Assert.Equal(new byte[] { 0x11, 0x12, 0x21, 0x22 }, transport.Writes.SelectMany(w => w).ToArray());
+        Assert.True(Stopwatch.GetElapsedTime(times[0], times[1]).TotalMilliseconds >= byteInterval);
+        Assert.True(Stopwatch.GetElapsedTime(times[1], times[2]).TotalMilliseconds >= Math.Max(messageInterval, byteInterval));
+        Assert.True(Stopwatch.GetElapsedTime(times[2], times[3]).TotalMilliseconds >= byteInterval);
+    }
+
     [Fact]
     public void Message_pacing_change_applies_to_next_message_without_reconnect()
     {

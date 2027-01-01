@@ -40,7 +40,7 @@ public sealed class SerialChannel : IDisposable
     /// <summary>Port settings used for subsequent acquisitions.</summary>
     public SerialPortSettings PortSettings { get; set; }
 
-    /// <summary>Minimum delay in milliseconds between complete messages; -1 disables message-level pacing.</summary>
+    /// <summary>Minimum delay in milliseconds from the preceding write return to the first write of the next message; independent of byte pacing. -1 disables message-level pacing.</summary>
     public int MillisecondsBetweenMessages { get; set; } = -1;
 
     /// <summary>Minimum delay in milliseconds between transmitted bytes; -1 writes each frame in one operation.</summary>
@@ -1208,7 +1208,9 @@ public sealed class SerialChannel : IDisposable
 
         for (var offset = 0; offset < wire.Length; offset++)
         {
-            if (!WaitForTransmitPacing(session, byteInterval, pacingWaits)) return false;
+            // At a frame boundary both independent minimum intervals apply to the same clock.
+            var interval = offset == 0 ? Math.Max(messageInterval, byteInterval) : byteInterval;
+            if (!WaitForTransmitPacing(session, interval, pacingWaits)) return false;
             if (!WriteOnce(session, wire, offset, 1, bytePaced: true)) return false;
         }
         return true;

@@ -11,7 +11,8 @@ namespace SerialCommunications.Serial;
 public sealed record SerialChannelConfiguration(SerialPortSettings PortSettings)
 {
     /// <summary>
-    /// Minimum delay in milliseconds between logical messages when writing a complete message at once;
+    /// Minimum delay in milliseconds between logical messages, independent of byte pacing;
+    /// measured from the preceding write return to the first write of the next message.
     /// -1 disables message-level pacing.
     /// </summary>
     public int MillisecondsBetweenMessages { get; init; } = -1;

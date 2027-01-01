@@ -64,3 +64,7 @@ GitHub Releases is the distribution point; no NuGet.org publishing or committed 
 - Keep library behavior testable without UI dependencies. Preserve characterized behavior; correctness and explicit ownership/semantics outrank convenience. Avoid speculative API and naive O(N²) work where scale matters.
 - Keep concise XML docs for public invariants, units/defaults/special values, ownership/lifetime/threading and non-obvious algorithms; do not narrate obvious code or enable CS1591 simply to require comments on every identifier.
 - Proceed autonomously through coherent work; discuss extensive architectural changes first, and ask for consumer testing at useful checkpoints rather than after every commit. Never claim tests passed without evidence. Stable behavior belongs in code, tests, XML docs and README; retain only unresolved work and easy-to-lose constraints here.
+
+### Combined transmit pacing qualification
+
+SerialBench physical qualification test 05 exposed message pacing being bypassed when byte pacing was enabled (500 ms configured, 33 and 46 ms observed between frames). Both constraints are independent. At the first byte of a frame enforce the maximum of the two intervals against the existing write-return stopwatch; subsequent bytes use byte pacing alone. Preserve existing initial-session timing and cancellation behavior. Added regression cases for either interval dominating. Local tests and physical rerun pending.
