@@ -24,9 +24,16 @@ public sealed record SerialChannelConfiguration(SerialPortSettings PortSettings)
     public int MillisecondsBetweenBytes { get; init; } = -1;
 
     /// <summary>
-    /// Receive silence interval, in milliseconds, used to complete silence-framed messages. Values below
-    /// one millisecond are treated as one millisecond when a receive session is created.
+    /// Receive silence interval in milliseconds; values below one are treated as one.
     /// </summary>
+    /// <remarks>
+    /// This interval measures host-side receive acquisition gaps, not physical UART character gaps.
+    /// USB serial bridges, driver buffering, notification latency and OS scheduling can produce
+    /// acquisition gaps much longer than wire gaps. Choose a value conservatively for the actual
+    /// hardware, software and protocol. With silence-delimited framing, it must also be short
+    /// enough to distinguish successive messages. Explicit suffix framing can complete a message
+    /// without waiting for this timeout. The default is not a universal safe value.
+    /// </remarks>
     public int MaximumMillisecondsSilenceInMessage { get; init; } = 5;
 
     /// <summary>Message framing, check calculation, and invalid-message delivery policy.</summary>
