@@ -68,3 +68,5 @@ GitHub Releases is the distribution point; no NuGet.org publishing or committed 
 ### Combined transmit pacing qualification
 
 SerialBench physical qualification test 05 exposed message pacing being bypassed when byte pacing was enabled (500 ms configured, 33 and 46 ms observed between frames). Both constraints are independent. At the first byte of a frame enforce the maximum of the two intervals against the existing write-return stopwatch; subsequent bytes use byte pacing alone. Preserve existing initial-session timing and cancellation behavior. Added regression cases for either interval dominating. Local tests and physical rerun pending.
+
+Validation of 879ca066: local Windows tests 305 passed, 32 skipped. SerialBench physical test 05 rerun passed: inter-frame write-return-to-attempt intervals 508 and 502 ms (500 ms minimum); 24 intra-frame intervals 30–46 ms, mean 33.375 ms (30 ms minimum). Initial delay 515 ms. Host-side timing, not electrical wire timing.
